@@ -27,6 +27,7 @@ Player counts follow privacy.py (0 or 5+); its COUNTS list names these fields.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from math import asin, cos, radians, sin, sqrt
@@ -42,6 +43,7 @@ TRIP_SHARE = 0.80
 FULL, BUSY = 80.0, 60.0
 TRAVEL_KM = 9.0
 MIN_N = 5
+BURN_IN_DAYS = 42
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 PARTS = (("Morning", 0, 12), ("Afternoon", 12, 17), ("Evening", 17, 24))
 
@@ -217,14 +219,21 @@ def _players(o, g, near, home, rating, nb, fv, vmap, dist, end_ts):
         segs.append({"level": c, "players": _hold(len(ids)),
                      "playsAt": [vmap[int(v)]["name"] for v in where.index if int(v) in vmap],
                      "when": [w for w, _ in when], "fill": _r1(100 * ss["fill"].mean()) if len(ss) else None})
-    # new to the area: first booking at any venue in range, per week (last 8 full weeks)
+    # new players: a player's first booking anywhere we track, at a venue in
+    # range, per week. Weeks closer than BURN_IN to the first data are left out:
+    # there, "first seen" is mostly players who already played before we
+    # started watching, so the count falls away for no real reason.
     weekly = []
-    if fv is not None:
-        firsts = fv[fv["fid"].isin(near)].groupby("pbp_user_id")["first_date"].min().dropna()
+    if fv is not None and len(fv):
+        first = fv.sort_values("first_date").drop_duplicates("pbp_user_id")
+        first = first[first["fid"].isin(near)]["first_date"].dropna()
+        since = fv["first_date"].min() + timedelta(days=BURN_IN_DAYS)
         last = end_ts - timedelta(days=end_ts.dayofweek + 7)
         for i in range(7, -1, -1):
             a = last - timedelta(weeks=i)
-            weekly.append({"week": str(a.date()), "players": _hold(((firsts >= a) & (firsts < a + timedelta(days=7))).sum())})
+            if a < since:
+                continue
+            weekly.append({"week": str(a.date()), "players": _hold(((first >= a) & (first < a + timedelta(days=7))).sum())})
     # players who travel 9 km+ from their own venue to another in range
     trav = []
     for (h, v), n in (oo[oo["fid"] != oo["pbp_user_id"].map(home)]
@@ -300,9 +309,14 @@ def _full(g, vmap):
     return rows
 
 
+def _junior(title):
+    return isinstance(title, str) and bool(re.search(r"\b(junior|juniors|youth|kids?|teens?|u\d{2})\b", title, re.I))
+
+
 def example_week(g, site, vmap, max_sessions=8, per_kind=2):
     """An example first week on the venue's courts, from the sessions nearby
-    that run 90%+ full: one session per day and time, at most two of a kind,
+    that run 90%+ full (no leagues, no junior sessions): sessions never need
+    more courts at once than the venue has, at most two of a kind,
     courts from the usual places per court for that kind nearby (one court left
     for hire on weeknights while the venue has 3+), priced at the kind's
     median per player-hour nearby times its usual length."""
@@ -315,24 +329,34 @@ def example_week(g, site, vmap, max_sessions=8, per_kind=2):
     cap = g.groupby("kind")["capacity"].median()
     dur = g.groupby("kind")["dur_h"].median() if "dur_h" in g else pd.Series(dtype=float)
     pph = g.groupby("kind")["price_hr"].median()
-    used, kinds, rows = set(), Counter(), []
+    busy = defaultdict(int)          # (dow, half-hour) -> courts taken
+    kinds, rows = Counter(), []
     for r in sorted(full, key=lambda r: -r["fill"]):
-        slot = (r["dow"], r["hm"][:2])
         k = r["kind"]
-        if slot in used or kinds[k] >= per_kind:
+        # a league runs as a season and a junior session needs its own coaches:
+        # neither belongs in a first week
+        if "league" in k.lower() or _junior(r.get("title")) or kinds[k] >= per_kind:
             continue
-        evening_weekday = r["dow"] < 5 and int(r["hm"][:2]) >= 17
+        h0 = int(r["hm"][:2]) + int(r["hm"][3:5]) / 60
+        evening_weekday = r["dow"] < 5 and h0 >= 17
         top = courts - 1 if evening_weekday and courts >= 3 else courts
         per = float(ppc.get(k, 4) or 4)
         n_courts = int(max(1, min(top, round(float(cap.get(k, per * top)) / per))))
-        length = float(dur.get(k, 2.0)) if dur.get(k, np.nan) == dur.get(k, np.nan) else 2.0
+        d = dur.get(k, np.nan)
+        length = float(d) if d == d and d else 2.0
+        halves = [(r["dow"], int(2 * h0) + i) for i in range(int(np.ceil(2 * length)))]
+        free = courts - max(busy[x] for x in halves)
+        if free < 1:
+            continue
+        n_courts = min(n_courts, free)
         price = pph.get(k, np.nan)
         rows.append({"dow": r["dow"], "hm": r["hm"], "kind": k, "courts": n_courts, "of": courts,
                      "places": int(round(n_courts * per)), "hours": _r1(length),
                      "price": int(round(price * length)) if price == price else None,
                      "because": {"venue": r["venue"], "title": r["title"], "fill": r["fill"],
                                  "waitlist": r["waitlist"], "soldOutDaysAhead": r["soldOutDaysAhead"]}})
-        used.add(slot)
+        for x in halves:
+            busy[x] += n_courts
         kinds[k] += 1
         if len(rows) >= max_sessions:
             break
