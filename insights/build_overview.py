@@ -807,7 +807,7 @@ def main():
     # the new venue guide's figures, for every venue on the list (guide.py, 28 Nov 2026)
     import guide as GD
     try:
-        data["figures"]["guide"] = GD.build(f, okv_play, R.FIRSTS, vmap, end_day, data["figures"].get("groups"), oneoff)
+        data["figures"]["guide"] = GD.build(f, okv_play, R.FIRSTS, vmap, end_day, data["figures"].get("groups"), oneoff, tl)
         print(f"New venue guide: {len(data['figures']['guide']['venues'])} venues")
     except Exception as e:      # new: never let it stop the rest of the build
         import traceback
