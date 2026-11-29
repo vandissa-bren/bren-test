@@ -65,3 +65,26 @@ def test_a_venue_with_nothing_nearby_gets_no_guide():
     vmap = {3: FAR, 1: A}
     out = GD.build(f[f["fid"] == 1], okv, firsts, vmap, date(2026, 11, 30), {"venues": {}})["venues"]
     assert "3" not in out
+
+
+def test_the_example_week_never_needs_more_courts_than_the_venue_has():
+    import guide as G
+    rows = []
+    k = 0
+    for title, hm, fg, lvl in [("Intermediate social", "18:00", "Social & open play", "intermediate"),
+                               ("Advanced social", "19:30", "Social & open play", "advanced"),
+                               ("Youth league", "12:30", "League & ladder", "no level stated")]:
+        for w in range(6):
+            d = pd.Timestamp("2026-10-02") + pd.Timedelta(weeks=w)      # Fridays
+            k += 1
+            rows.append({"session_key": f"w{k}", "fid": 1, "title": title, "lvl": lvl, "fgroup": fg,
+                         "starts_at": pd.Timestamp(f"{d.date()} {hm}", tz="Australia/Melbourne").tz_convert("UTC"),
+                         "capacity": 20, "fill": 1.0, "sold_out": True, "so_h": 48.0, "price_hr": 12.5,
+                         "dur_h": 2.0, "courts": 4, "hire_rate": 45.0, "waitlist_max": 1})
+    x = G.FG._series(pd.DataFrame(rows))
+    x["_part"] = x["_h"].map(G._part)
+    x["kind"] = [G.kind_of(a, b) for a, b in zip(x["fgroup"], x["lvl"])]
+    w = G.example_week(x, SITE, {1: A, 9: SITE})
+    assert not any("league" in s["kind"].lower() for s in w["sessions"])
+    # 6 PM and 7:30 PM overlap: together they fit in 5 courts
+    assert sum(s["courts"] for s in w["sessions"]) <= 5
