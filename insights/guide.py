@@ -13,10 +13,12 @@ just opened gets one too), the market within its player range:
                its two fullest kinds and its fullest regular session
   moving       kinds whose fill moved 15+ points, last 28 days against the 28 before
   prices       per kind: median, lowest and highest price per player-hour; court hire
-  players      players whose own venue is in range: how many, their level, how
-               often they play, new to the area each week, groups by level
-               (where they play, when, how full their sessions run), players who
-               travel 9 km+ between venues in range, first-timers who came back
+  players      players whose own venue is in range: how many, their DUPR rating
+               mix ("levels"; most have none), how often they play, new players
+               each week, groups by the level of session each player books most
+               (where they play, what and when, how full those sessions run),
+               players who travel 9 km+ between venues in range, first-timers
+               who came back
   groups       social groups (more_figures.groups) at venues in range
   grid         day x part of day: how full, sessions; the five fullest and emptiest
   kinds        kind x level: sessions a week, how full, sold out, 4-week change
@@ -44,6 +46,7 @@ FULL, BUSY = 80.0, 60.0
 TRAVEL_KM = 9.0
 MIN_N = 5
 BURN_IN_DAYS = 42
+BOOKED_LEVELS = ("beginner", "intermediate", "advanced")
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 PARTS = (("Morning", 0, 12), ("Afternoon", 12, 17), ("Evening", 17, 24))
 
@@ -206,19 +209,28 @@ def _players(o, g, near, home, rating, nb, fv, vmap, dist, end_ts):
     cls = rating.reindex(hp).map(_rating_class)
     freq = nb.reindex(hp)
     oo = o[o["pbp_user_id"].isin(hp) & o["fid"].isin(near)]
+    # player groups by the level of the sessions they book (most players have
+    # no DUPR rating, so their rating can't group them): each player's most
+    # booked stated level in range, else "no level stated"
     segs = []
     sk = g.set_index("session_key")
-    for c in ("advanced", "intermediate", "beginner", "unrated"):
-        ids = cls[cls == c].index
-        b = oo[oo["pbp_user_id"].isin(ids)]
+    bl = oo.assign(lvl=oo["session_key"].map(sk["lvl"]), kind=oo["session_key"].map(sk["kind"]))
+    stated = bl[bl["lvl"].isin(BOOKED_LEVELS)]
+    usual = stated.groupby("pbp_user_id")["lvl"].agg(lambda v: v.value_counts().index[0])
+    usual = usual.reindex(hp).fillna("no level stated")
+    for c in BOOKED_LEVELS + ("no level stated",):
+        ids = usual[usual == c].index
+        b = bl[bl["pbp_user_id"].isin(ids)]
         if not len(b):
             continue
         where = b["fid"].value_counts().head(3)
         ss = sk.reindex(b["session_key"].unique()).dropna(subset=["fill"])
         when = Counter(f"{DAYS[int(d)]} {p.lower()}" for d, p in zip(ss["_dow"], ss["_part"])).most_common(2)
+        books = b["kind"].dropna().value_counts().head(2)
         segs.append({"level": c, "players": _hold(len(ids)),
                      "playsAt": [vmap[int(v)]["name"] for v in where.index if int(v) in vmap],
-                     "when": [w for w, _ in when], "fill": _r1(100 * ss["fill"].mean()) if len(ss) else None})
+                     "books": list(books.index), "when": [w for w, _ in when],
+                     "fill": _r1(100 * ss["fill"].mean()) if len(ss) else None})
     # new players: a player's first booking anywhere we track, at a venue in
     # range, per week. Weeks closer than BURN_IN to the first data are left out:
     # there, "first seen" is mostly players who already played before we
