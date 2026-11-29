@@ -103,11 +103,28 @@ def test_player_groups_follow_the_sessions_they_book():
 def test_players_who_travel_out_of_range_shape_the_week():
     f, okv, firsts = _market()
     far = f[f["fid"] == 3]["session_key"].head(2)     # fewer than at home, so home stays near
-    extra = [{"pbp_user_id": p, "session_key": s, "fid": 3, "rating": 3.0} for p in range(10) for s in far]
+    extra = [{"pbp_user_id": p, "session_key": s, "fid": 3, "rating": 3.0} for p in range(30) for s in far]
     okv = pd.concat([okv, pd.DataFrame(extra)], ignore_index=True)
     g = GD.build(f, okv, firsts, {9: SITE, 1: A, 2: B, 3: FAR}, date(2026, 11, 30), {"venues": {}})["venues"]["9"]
     away = g["elsewhere"]
-    assert away and away[0]["venue"] == "Far Away" and away[0]["players"] == 10
-    reasons = [b["type"] for s in g["week"]["sessions"] for b in s["because"]]
-    assert "elsewhere" in reasons
+    assert away and away[0]["venue"] == "Far Away" and away[0]["players"] == 30
+    # Tuesday 6 PM intermediate: Real Dill's runs 92% full and 30 players also go to
+    # Far Away's, so the area needs more places than it has; the week runs one
+    tue = [s for s in g["week"]["sessions"] if s["dow"] == 1 and s["kind"].startswith("Intermediate")]
+    assert tue and tue[0]["short"] > 0 and tue[0]["wentOut"] > 6 and tue[0]["elsewhere"]["venue"] == "Far Away"
+    assert tue[0]["band"] == "Tue 5–7 PM"
+    assert {b["type"] for b in tue[0]["because"]} >= {"works", "missing"}
+    assert next(b for b in tue[0]["because"] if b["type"] == "missing")["elsewhere"]["venue"] == "Far Away"
+    assert g["gaps"]["short"][0]["kind"].startswith("Intermediate")
+    # Runway's learn to play runs 15% full: more is offered than booked
+    assert any(r["kind"].endswith("learn to play") for r in g["gaps"]["over"])
     assert {r["level"] for r in g["levelGap"]} == {"beginner", "intermediate", "advanced"}
+
+
+def test_a_session_that_sells_out_early_counts_the_players_it_turned_away():
+    import guide as G
+    curve = {"*": np.array([1.0, 2, 4, 8, 12, 24, 48, 72, 96, 120])}     # 30% book within 8 hours
+    r = {"kind": "x", "capacity": 20, "sold_out": True, "so_h": 8.0, "waitlist_max": 2}
+    assert round(G._turned_away(r, curve), 1) == round(20 * 0.4 / 0.6, 1)   # 4 of 10 book within 8 h
+    assert G._turned_away(dict(r, so_h=200.0), curve) == 20                    # capped at one more session
+    assert G._turned_away(dict(r, sold_out=False), curve) == 0
