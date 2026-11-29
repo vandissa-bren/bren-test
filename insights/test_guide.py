@@ -98,3 +98,16 @@ def test_player_groups_follow_the_sessions_they_book():
     assert set(segs) <= {"beginner", "intermediate", "advanced", "no level stated"}
     assert segs["intermediate"]["playsAt"][0] == "Real Dill"
     assert sum(s["players"] for s in segs.values()) == g["players"]["home"]
+
+
+def test_players_who_travel_out_of_range_shape_the_week():
+    f, okv, firsts = _market()
+    far = f[f["fid"] == 3]["session_key"].head(2)     # fewer than at home, so home stays near
+    extra = [{"pbp_user_id": p, "session_key": s, "fid": 3, "rating": 3.0} for p in range(10) for s in far]
+    okv = pd.concat([okv, pd.DataFrame(extra)], ignore_index=True)
+    g = GD.build(f, okv, firsts, {9: SITE, 1: A, 2: B, 3: FAR}, date(2026, 11, 30), {"venues": {}})["venues"]["9"]
+    away = g["elsewhere"]
+    assert away and away[0]["venue"] == "Far Away" and away[0]["players"] == 10
+    reasons = [b["type"] for s in g["week"]["sessions"] for b in s["because"]]
+    assert "elsewhere" in reasons
+    assert {r["level"] for r in g["levelGap"]} == {"beginner", "intermediate", "advanced"}
