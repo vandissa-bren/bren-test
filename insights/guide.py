@@ -373,7 +373,7 @@ def _level_of(kind):
     return w if w in BOOKED_LEVELS else None
 
 
-def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_kind=2):
+def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_kind=2, per_day=2, min_courts=2):
     """An example first week on the venue's courts. Candidate sessions come
     from three signals, scored together:
       nearby     a session in range that runs 90%+ full (more for a waitlist)
@@ -382,7 +382,8 @@ def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_
       level      the level's players per weekly place in range against the
                  other levels (_level_gap): an under-served level counts more
     The same day, hour and kind from several signals adds up. Then the best
-    are placed: no leagues or junior sessions, at most two of a kind, never
+    are placed: no leagues or junior sessions, at most two a day, at most two
+    of a kind (more for the level most players book), at least two courts, never
     more courts at once than the venue has (one left for hire on weeknight
     evenings while it has 3+), courts from the usual places per court for
     that kind nearby, priced at the kind's median per player-hour nearby
@@ -395,9 +396,20 @@ def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_
     cap = g.groupby("kind")["capacity"].median()
     dur = g.groupby("kind")["dur_h"].median() if "dur_h" in g else pd.Series(dtype=float)
     pph = g.groupby("kind")["price_hr"].median()
+    # a level counts more when it has more players per place than the others,
+    # and when its sessions already run fuller than the others
     ratios = {r["level"]: r["playersPerPlace"] for r in level_gap or [] if r.get("playersPerPlace")}
+    fills = {r["level"]: r["fill"] for r in level_gap or [] if r.get("fill") is not None}
     mid = float(np.median(list(ratios.values()))) if ratios else None
-    boost = {lv: float(np.clip(v / mid - 1, 0, 0.5)) for lv, v in ratios.items()} if mid else {}
+    mf = float(np.mean(list(fills.values()))) if fills else None
+    boost = {}
+    for lv in BOOKED_LEVELS:
+        b = (ratios[lv] / mid - 1 if mid and lv in ratios else 0) + ((fills[lv] - mf) / 100 if mf is not None and lv in fills else 0)
+        boost[lv] = float(np.clip(b, 0, 0.5))
+    # how many sessions of a kind: more for the level most players book
+    players = {r["level"]: r.get("players") or 0 for r in level_gap or []}
+    total = sum(players.values())
+    limit = {lv: max(per_kind, int(round(max_sessions * n / total))) for lv, n in players.items()} if total else {}
 
     cand = {}
     def add(dow, hm, kind, title, score, why):
@@ -423,10 +435,10 @@ def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_
             c["because"].append({"type": "level", "level": lv, "playersPerPlace": ratios[lv]})
 
     busy = defaultdict(int)          # (dow, half-hour) -> courts taken
-    kinds, rows = Counter(), []
+    kinds, days, rows = Counter(), Counter(), []
     for c in sorted(cand.values(), key=lambda c: -c["score"]):
         k = c["kind"]
-        if kinds[k] >= per_kind:
+        if kinds[k] >= limit.get(_level_of(k), per_kind) or days[c["dow"]] >= per_day:
             continue
         h0 = int(c["hm"][:2]) + int(c["hm"][3:5]) / 60
         evening_weekday = c["dow"] < 5 and h0 >= 17
@@ -437,9 +449,9 @@ def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_
         length = float(d) if d == d and d else 2.0
         halves = [(c["dow"], int(2 * h0) + i) for i in range(int(np.ceil(2 * length)))]
         free = courts - max(busy[x] for x in halves)
-        if free < 1:
+        n_courts = max(min_courts, min(n_courts, free))
+        if n_courts > free:      # too few courts left for a real session
             continue
-        n_courts = min(n_courts, free)
         price = pph.get(k, np.nan)
         rows.append({"dow": c["dow"], "hm": c["hm"], "kind": k, "courts": n_courts, "of": courts,
                      "places": int(round(n_courts * per)), "hours": _r1(length),
@@ -448,6 +460,7 @@ def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_
         for x in halves:
             busy[x] += n_courts
         kinds[k] += 1
+        days[c["dow"]] += 1
         if len(rows) >= max_sessions:
             break
     rows.sort(key=lambda r: (r["dow"], r["hm"]))
