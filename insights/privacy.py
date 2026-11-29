@@ -114,7 +114,6 @@ COUNTS = [
     "figures.guide.venues.*.players.newWeekly[].players", "figures.guide.venues.*.players.travel[].players",
     "figures.guide.venues.*.groups.players", "figures.guide.venues.*.groups.list[].size",
     "figures.guide.venues.*.elsewhere[].players", "figures.guide.venues.*.levelGap[].players",
-    "figures.guide.venues.*.week.sessions[].because[].players",
 ]
 
 # (rate path, base path), both relative to the same parent object. The rate is
