@@ -88,3 +88,13 @@ def test_the_example_week_never_needs_more_courts_than_the_venue_has():
     assert not any("league" in s["kind"].lower() for s in w["sessions"])
     # 6 PM and 7:30 PM overlap: together they fit in 5 courts
     assert sum(s["courts"] for s in w["sessions"]) <= 5
+
+
+def test_player_groups_follow_the_sessions_they_book():
+    f, okv, firsts = _market()
+    g = GD.build(f, okv, firsts, {9: SITE, 1: A, 2: B, 3: FAR}, date(2026, 11, 30), {"venues": {}})["venues"]["9"]
+    segs = {s["level"]: s for s in g["players"]["segments"]}
+    # Runway's regulars book its advanced social and learn-to-play; Real Dill's its intermediate night
+    assert set(segs) <= {"beginner", "intermediate", "advanced", "no level stated"}
+    assert segs["intermediate"]["playsAt"][0] == "Real Dill"
+    assert sum(s["players"] for s in segs.values()) == g["players"]["home"]
