@@ -142,8 +142,11 @@ def build(f: pd.DataFrame, okv: pd.DataFrame, firsts, vmap: dict, end_day: date,
             **_grid(g),
             "kinds": _kinds(g, weeks, end_ts),
             "full": _full(g, vmap),
-            "week": example_week(g, site, vmap),
         }
+        gd = out[str(fid)]
+        gd["elsewhere"] = _elsewhere(x, o, home[home.isin(near)].index, near, fid, vmap, site)
+        gd["levelGap"] = _level_gap(g, gd["players"]["segments"], weeks)
+        gd["week"] = example_week(g, site, vmap, gd["elsewhere"], gd["levelGap"])
     return {"venues": out}
 
 
@@ -325,48 +328,123 @@ def _junior(title):
     return isinstance(title, str) and bool(re.search(r"\b(junior|juniors|youth|kids?|teens?|u\d{2})\b", title, re.I))
 
 
-def example_week(g, site, vmap, max_sessions=8, per_kind=2):
-    """An example first week on the venue's courts, from the sessions nearby
-    that run 90%+ full (no leagues, no junior sessions): sessions never need
-    more courts at once than the venue has, at most two of a kind,
-    courts from the usual places per court for that kind nearby (one court left
-    for hire on weeknights while the venue has 3+), priced at the kind's
-    median per player-hour nearby times its usual length."""
+def _elsewhere(x, o, local, near, fid, vmap, site):
+    """Regular sessions outside the range that players from inside it travel
+    to: demand the area exports. One row per session series with 5+ local
+    players: venue, distance from the site, day and time, kind, how full."""
+    away = o[o["pbp_user_id"].isin(local) & ~o["fid"].isin(near) & (o["fid"] != fid)]
+    if not len(away):
+        return []
+    xs = x.set_index("session_key")
+    a = away.assign(sid=away["session_key"].map(xs["sid"])).dropna(subset=["sid"])
+    rows = []
+    for sid, b in a.groupby("sid"):
+        n = b["pbp_user_id"].nunique()
+        if n < MIN_N:
+            continue
+        ss = x[x["sid"] == sid]
+        if len(ss) < 3:
+            continue
+        v = int(ss["fid"].iloc[0])
+        rows.append({"venue": vmap[v]["name"] if v in vmap else None, "km": _r1(_km(site, vmap[v])) if v in vmap else None,
+                     "dow": int(ss["_dow"].iloc[0]), "hm": ss["_hm"].iloc[0], "kind": ss["kind"].mode().iloc[0],
+                     "title": ss["title"].dropna().iloc[-1] if ss["title"].notna().any() else None,
+                     "players": _hold(n), "fill": _r1(100 * ss["fill"].mean())})
+    return sorted(rows, key=lambda r: -(r["players"] or 0))[:8]
+
+
+def _level_gap(g, segments, weeks):
+    """Players nearby who mostly book each level, against the places a week
+    offered at that level in range, and how full those places run."""
+    seg = {s["level"]: s.get("players") for s in segments or []}
+    rows = []
+    for lv in BOOKED_LEVELS:
+        a = g[g["lvl"] == lv]
+        places = a["capacity"].sum() / weeks if len(a) else 0.0
+        players = seg.get(lv)
+        rows.append({"level": lv, "players": players, "placesPerWeek": _r1(places),
+                     "fill": _r1(100 * a["fill"].mean()) if len(a) else None,
+                     "playersPerPlace": _r1(players / places) if players and places else None})
+    return rows
+
+
+def _level_of(kind):
+    w = (kind or "").split(" ")[0].lower()
+    return w if w in BOOKED_LEVELS else None
+
+
+def example_week(g, site, vmap, elsewhere=(), level_gap=(), max_sessions=8, per_kind=2):
+    """An example first week on the venue's courts. Candidate sessions come
+    from three signals, scored together:
+      nearby     a session in range that runs 90%+ full (more for a waitlist)
+      elsewhere  a session outside the range that 5+ players from inside it
+                 travel to (_elsewhere): demand the area sends away
+      level      the level's players per weekly place in range against the
+                 other levels (_level_gap): an under-served level counts more
+    The same day, hour and kind from several signals adds up. Then the best
+    are placed: no leagues or junior sessions, at most two of a kind, never
+    more courts at once than the venue has (one left for hire on weeknight
+    evenings while it has 3+), courts from the usual places per court for
+    that kind nearby, priced at the kind's median per player-hour nearby
+    times its usual length."""
     courts = site.get("courts")
     if not courts or g.empty:
         return None
     courts = int(courts)
-    full = _full(g, vmap)
     ppc = (g["capacity"] / g["courts"].clip(lower=1)).groupby(g["kind"]).median()
     cap = g.groupby("kind")["capacity"].median()
     dur = g.groupby("kind")["dur_h"].median() if "dur_h" in g else pd.Series(dtype=float)
     pph = g.groupby("kind")["price_hr"].median()
+    ratios = {r["level"]: r["playersPerPlace"] for r in level_gap or [] if r.get("playersPerPlace")}
+    mid = float(np.median(list(ratios.values()))) if ratios else None
+    boost = {lv: float(np.clip(v / mid - 1, 0, 0.5)) for lv, v in ratios.items()} if mid else {}
+
+    cand = {}
+    def add(dow, hm, kind, title, score, why):
+        if "league" in kind.lower() or _junior(title):
+            return
+        key = (dow, hm[:2], kind)
+        c = cand.setdefault(key, {"dow": dow, "hm": hm, "kind": kind, "score": 0.0, "because": []})
+        c["score"] += score
+        c["because"].append(why)
+    for r in _full(g, vmap):
+        add(r["dow"], r["hm"], r["kind"], r["title"], 1.0 + (r["fill"] - 90) / 100 + (0.2 if r["waitlist"] else 0),
+            {"type": "nearby", "venue": r["venue"], "title": r["title"], "fill": r["fill"],
+             "waitlist": r["waitlist"], "soldOutDaysAhead": r["soldOutDaysAhead"]})
+    for r in elsewhere or []:
+        if r.get("players"):
+            add(r["dow"], r["hm"], r["kind"], r["title"], 0.6 + min(r["players"], 30) / 50,
+                {"type": "elsewhere", "venue": r["venue"], "km": r["km"], "title": r["title"],
+                 "players": r["players"], "fill": r["fill"]})
+    for c in cand.values():
+        lv = _level_of(c["kind"])
+        if boost.get(lv):
+            c["score"] *= 1 + boost[lv]
+            c["because"].append({"type": "level", "level": lv, "playersPerPlace": ratios[lv]})
+
     busy = defaultdict(int)          # (dow, half-hour) -> courts taken
     kinds, rows = Counter(), []
-    for r in sorted(full, key=lambda r: -r["fill"]):
-        k = r["kind"]
-        # a league runs as a season and a junior session needs its own coaches:
-        # neither belongs in a first week
-        if "league" in k.lower() or _junior(r.get("title")) or kinds[k] >= per_kind:
+    for c in sorted(cand.values(), key=lambda c: -c["score"]):
+        k = c["kind"]
+        if kinds[k] >= per_kind:
             continue
-        h0 = int(r["hm"][:2]) + int(r["hm"][3:5]) / 60
-        evening_weekday = r["dow"] < 5 and h0 >= 17
+        h0 = int(c["hm"][:2]) + int(c["hm"][3:5]) / 60
+        evening_weekday = c["dow"] < 5 and h0 >= 17
         top = courts - 1 if evening_weekday and courts >= 3 else courts
         per = float(ppc.get(k, 4) or 4)
         n_courts = int(max(1, min(top, round(float(cap.get(k, per * top)) / per))))
         d = dur.get(k, np.nan)
         length = float(d) if d == d and d else 2.0
-        halves = [(r["dow"], int(2 * h0) + i) for i in range(int(np.ceil(2 * length)))]
+        halves = [(c["dow"], int(2 * h0) + i) for i in range(int(np.ceil(2 * length)))]
         free = courts - max(busy[x] for x in halves)
         if free < 1:
             continue
         n_courts = min(n_courts, free)
         price = pph.get(k, np.nan)
-        rows.append({"dow": r["dow"], "hm": r["hm"], "kind": k, "courts": n_courts, "of": courts,
+        rows.append({"dow": c["dow"], "hm": c["hm"], "kind": k, "courts": n_courts, "of": courts,
                      "places": int(round(n_courts * per)), "hours": _r1(length),
                      "price": int(round(price * length)) if price == price else None,
-                     "because": {"venue": r["venue"], "title": r["title"], "fill": r["fill"],
-                                 "waitlist": r["waitlist"], "soldOutDaysAhead": r["soldOutDaysAhead"]}})
+                     "score": _r1(c["score"]), "because": c["because"]})
         for x in halves:
             busy[x] += n_courts
         kinds[k] += 1
