@@ -424,6 +424,20 @@ def _hav(lat1, lng1, lat2, lng2):
     return 2 * 6371 * np.arcsin(np.sqrt(h))
 
 
+def _like(rows, vmap):
+    """How a set of real sessions is run: their venue (the most common), and
+    the median courts, places, length and price for one player."""
+    if rows is None or rows.empty:
+        return None
+    v = int(rows["fid"].mode().iloc[0])
+    med = lambda col: float(rows[col].median()) if col in rows and rows[col].notna().any() else None
+    courts, places, hours = med("courts"), med("capacity"), med("dur_h")
+    pr = (rows["price_hr"] * rows["dur_h"]).median() if "price_hr" in rows and "dur_h" in rows else np.nan
+    return {"venue": vmap.get(v, {}).get("name"), "sessions": int(len(rows)),
+            "courts": int(round(courts)) if courts else None, "places": int(round(places)) if places else None,
+            "hours": _r1(hours), "price": int(round(pr)) if pr == pr else None}
+
+
 def market(x, o, g, home, site, near, vmap, weeks):
     """One row per (day, time band, kind) where players book or the range
     offers sessions, typed expand / gap / new / served (see above)."""
@@ -463,7 +477,8 @@ def market(x, o, g, home, site, near, vmap, weeks):
             t = r[r["fid"] == v]
             top = {"venue": vmap[v]["name"], "km": _r1(_km(site, vmap[v])), "players": _hold(where.iloc[0]),
                    "title": t["title"].mode().iloc[0] if t["title"].notna().any() else None,
-                   "hm": t["_hm"].mode().iloc[0]}
+                   "hm": t["_hm"].mode().iloc[0],
+                   "like": _like(x[x["session_key"].isin(t["session_key"])], vmap)}
         cells[k] = {"dow": int(k[0]), "band": int(k[1]), "kind": k[2], "players": int(len(a)),
                     "fromArea": int(a["home"].isin(near).sum()), "perWeek": float(a["n"].sum()) / weeks,
                     "fill": 100 * float(a["fill"].mean()), "hm": r["_hm"].mode().iloc[0], "playAt": top}
@@ -478,6 +493,7 @@ def market(x, o, g, home, site, near, vmap, weeks):
                  .groupby("_s").agg(fill=("fill", "mean"), fid=("fid", "first"), title=("title", "last"),
                                     hm=("_hm", "first"))
                  .dropna(subset=["fid"]).sort_values("fill", ascending=False, na_position="last"))
+        c["likeRange"] = _like(a, vmap)
         c.update({"supply": float(a["capacity"].sum()) / weeks, "perWeekRange": len(a) / weeks,
                   "rangeFill": 100 * float(a["fill"].mean()) if a["fill"].notna().any() else None,
                   "waitlist": int(wl.max()) if len(wl) and wl.max() > 0 else 0,
@@ -498,6 +514,10 @@ def market(x, o, g, home, site, near, vmap, weeks):
             c["type"] = "expand"
         else:
             c["type"] = "served"
+        # how a session like it is really run: the ones in range at that time,
+        # or for a gap or a new kind, the ones players travel to
+        away = (c.get("playAt") or {}).get("like")
+        c["like"] = c.get("likeRange") if c["type"] in ("expand", "served") and c.get("likeRange") else away
         # players who already travel past the site for it, counted for as
         # much as the sessions they play run full (a full session can't always
         # take them)
@@ -512,7 +532,9 @@ def _market_row(c):
            "perWeek": _r1(c["perWeek"]), "fill": _r1(c["fill"]), "supply": _r1(c["supply"]),
            "rangeFill": _r1(c["rangeFill"]), "score": _r1(c["score"])}
     if c.get("playAt"):
-        out["playAt"] = c["playAt"]
+        out["playAt"] = {k: v for k, v in c["playAt"].items() if k != "like"}
+    if c.get("like"):
+        out["like"] = c["like"]
     if c.get("inRange") and c["type"] in ("expand", "served"):
         out["inRange"] = dict(c["inRange"], waitlist=c.get("waitlist", 0), soldOutDaysAhead=c.get("soldOutDaysAhead"))
     return out
@@ -535,11 +557,12 @@ def example_week(g, site, vmap, cells=None, max_sessions=8, per_kind=2, per_day=
     players x how full their sessions run). The best for each level first, then
     the rest, each level's sessions in proportion to its closer players. No
     leagues (they need regulars a new venue doesn't have yet) and no junior
-    sessions; at most two a day and two of a kind; courts for the closer
-    players' bookings a week, at least two; a session that would need more
+    sessions; at most two a day and two of a kind; courts, places, length
+    and price from the sessions it is like (in range at that time, or for a gap or new kind the
+    ones players travel to): their median courts, places, length and price,
+    with places cut in step if fewer courts are free; a session that would need more
     courts than are free moves up to an hour either way; one court left for
-    hire on weeknight evenings while the venue has 3+; priced at the kind's
-    median per player-hour nearby times its usual length."""
+    hire on weeknight evenings while the venue has 3+."""
     courts = site.get("courts")
     if not courts or g.empty:
         return None
@@ -572,8 +595,10 @@ def example_week(g, site, vmap, cells=None, max_sessions=8, per_kind=2, per_day=
         if kinds[k] >= per_kind or days[c["dow"]] >= per_day or per_level[lv_of(c)] >= quota.get(lv_of(c), 1):
             continue
         per = per_of(k)
-        d = dur.get(k, np.nan)
+        like = c.get("like") or {}
+        d = like.get("hours") or dur.get(k, np.nan)
         length = float(d) if d == d and d else 2.0
+        want = like.get("courts") or max(min_courts, int(round(c["perWeek"] / per)))
         base = int(c["hm"][:2]) * 60 + int(c["hm"][3:5])
         placed = None
         for sh in shifts:
@@ -584,19 +609,25 @@ def example_week(g, site, vmap, cells=None, max_sessions=8, per_kind=2, per_day=
             top = courts - 1 if c["dow"] < 5 and h0 >= 17 and courts >= 3 else courts
             halves = [(c["dow"], int(2 * h0) + i) for i in range(int(np.ceil(2 * length)))]
             free = min(top, courts - max(busy[x] for x in halves))
-            n_courts = max(min_courts, min(free, int(round(c["perWeek"] / per))))
-            if n_courts <= free:
+            n_courts = min(want, free)
+            if n_courts >= min(min_courts, want):
                 placed = (m, halves, n_courts)
                 break
         if placed is None:
             continue
         m, halves, n_courts = placed
-        price = pph.get(k, np.nan)
-        if price != price:
-            price = fg_pph.get(kind_fg.get(k), np.nan)
+        if like.get("places") and like.get("courts"):
+            places = int(round(like["places"] * n_courts / like["courts"]))
+        else:
+            places = int(round(n_courts * per))
+        price = like.get("price")
+        if price is None:
+            p = pph.get(k, np.nan)
+            if p != p:
+                p = fg_pph.get(kind_fg.get(k), np.nan)
+            price = int(round(p * length)) if p == p else None
         rows.append(dict(_market_row(c), hm=f"{m // 60:02d}:{m % 60:02d}", moved=m - base,
-                         courts=n_courts, of=courts, places=int(round(n_courts * per)),
-                         hours=_r1(length), price=int(round(price * length)) if price == price else None))
+                         courts=n_courts, of=courts, places=places, hours=_r1(length), price=price))
         for x in halves:
             busy[x] += n_courts
         kinds[k] += 1
