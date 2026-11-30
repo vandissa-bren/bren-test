@@ -55,9 +55,7 @@ def test_guide_for_a_new_venue():
     assert [r["dow"] for r in full] == sorted(r["dow"] for r in full)     # Monday to Sunday
     assert all(r["fill"] >= 90 for r in full) and not any(r["venue"] == "Far Away" for r in full)
     w = g["week"]
-    assert w["courts"] == 5 and w["sessions"]
-    s = w["sessions"][0]
-    assert s["courts"] <= 4 and s["price"] == 25 and s["hours"] == 2.0      # weeknight evening keeps a court for hire
+    assert w["courts"] == 5
 
 
 def test_a_venue_with_nothing_nearby_gets_no_guide():
@@ -65,29 +63,6 @@ def test_a_venue_with_nothing_nearby_gets_no_guide():
     vmap = {3: FAR, 1: A}
     out = GD.build(f[f["fid"] == 1], okv, firsts, vmap, date(2026, 11, 30), {"venues": {}})["venues"]
     assert "3" not in out
-
-
-def test_the_example_week_never_needs_more_courts_than_the_venue_has():
-    import guide as G
-    rows = []
-    k = 0
-    for title, hm, fg, lvl in [("Intermediate social", "18:00", "Social & open play", "intermediate"),
-                               ("Advanced social", "19:30", "Social & open play", "advanced"),
-                               ("Youth league", "12:30", "League & ladder", "no level stated")]:
-        for w in range(6):
-            d = pd.Timestamp("2026-10-02") + pd.Timedelta(weeks=w)      # Fridays
-            k += 1
-            rows.append({"session_key": f"w{k}", "fid": 1, "title": title, "lvl": lvl, "fgroup": fg,
-                         "starts_at": pd.Timestamp(f"{d.date()} {hm}", tz="Australia/Melbourne").tz_convert("UTC"),
-                         "capacity": 20, "fill": 1.0, "sold_out": True, "so_h": 48.0, "price_hr": 12.5,
-                         "dur_h": 2.0, "courts": 4, "hire_rate": 45.0, "waitlist_max": 1})
-    x = G.FG._series(pd.DataFrame(rows))
-    x["_part"] = x["_h"].map(G._part)
-    x["kind"] = [G.kind_of(a, b) for a, b in zip(x["fgroup"], x["lvl"])]
-    w = G.example_week(x, SITE, {1: A, 9: SITE})
-    assert not any("league" in s["kind"].lower() for s in w["sessions"])
-    # 6 PM and 7:30 PM overlap: together they fit in 5 courts
-    assert sum(s["courts"] for s in w["sessions"]) <= 5
 
 
 def test_player_groups_follow_the_sessions_they_book():
@@ -100,31 +75,42 @@ def test_player_groups_follow_the_sessions_they_book():
     assert sum(s["players"] for s in segs.values()) == g["players"]["home"]
 
 
-def test_players_who_travel_out_of_range_shape_the_week():
-    f, okv, firsts = _market()
+def _travellers(f, okv, n=30, far_kind=("Far social", "Social & open play", "intermediate")):
     far = f[f["fid"] == 3]["session_key"].head(2)     # fewer than at home, so home stays near
-    extra = [{"pbp_user_id": p, "session_key": s, "fid": 3, "rating": 3.0} for p in range(30) for s in far]
-    okv = pd.concat([okv, pd.DataFrame(extra)], ignore_index=True)
+    extra = [{"pbp_user_id": p, "session_key": s, "fid": 3, "rating": 3.0} for p in range(n) for s in far]
+    return pd.concat([okv, pd.DataFrame(extra)], ignore_index=True)
+
+
+def test_players_who_travel_past_the_site_make_the_week():
+    f, okv, firsts = _market()
+    okv = _travellers(f, okv)
     g = GD.build(f, okv, firsts, {9: SITE, 1: A, 2: B, 3: FAR}, date(2026, 11, 30), {"venues": {}})["venues"]["9"]
-    away = g["elsewhere"]
-    assert away and away[0]["venue"] == "Far Away" and away[0]["players"] == 30
-    # Tuesday 6 PM intermediate: Real Dill's runs 92% full and 30 players also go to
-    # Far Away's, so the area needs more places than it has; the week runs one
-    tue = [s for s in g["week"]["sessions"] if s["dow"] == 1 and s["kind"].startswith("Intermediate")]
-    assert tue and tue[0]["short"] > 0 and tue[0]["wentOut"] > 6 and tue[0]["elsewhere"]["venue"] == "Far Away"
-    assert tue[0]["band"] == "Tue 5–7 PM"
-    assert {b["type"] for b in tue[0]["because"]} >= {"works", "missing"}
-    assert next(b for b in tue[0]["because"] if b["type"] == "missing")["elsewhere"]["venue"] == "Far Away"
-    assert g["gaps"]["short"][0]["kind"].startswith("Intermediate")
-    # Runway's learn to play runs 15% full: more is offered than booked
-    assert any(r["kind"].endswith("learn to play") for r in g["gaps"]["over"])
-    assert {r["level"] for r in g["levelGap"]} == {"beginner", "intermediate", "advanced"}
+    assert g["elsewhere"][0]["venue"] == "Far Away" and g["elsewhere"][0]["players"] == 30
+    # 30 players whose own venue is 4-8 km from the site go 40 km to Far Away on
+    # Tuesday at 6 PM for intermediate social. Real Dill's 10 mostly play it at
+    # Real Dill (nearer than the site for them), so only Runway's 20 count.
+    # Real Dill's at that time runs 92% full: room to expand
+    m = g["market"]["expand"][0]
+    assert m["band"] == "Tue 5–7 PM" and m["kind"].startswith("Intermediate") and m["players"] == 20
+    assert m["playAt"]["venue"] == "Far Away" and m["inRange"]["venue"] == "Real Dill"
+    s = g["week"]["sessions"]
+    i = next(x for x in s if x["kind"].startswith("Intermediate"))
+    assert i["type"] == "expand" and i["price"] == 25
+    # Real Dill's players who go 13 km to Runway's Tuesday advanced social: the site is 8 km from them
+    assert any(x["kind"].startswith("Advanced") and x["players"] == 7 for x in s)
+    assert sum(x["courts"] for x in s if x["hm"] == "18:00") <= 4     # a court kept for hire
 
 
-def test_a_session_that_sells_out_early_counts_the_players_it_turned_away():
-    import guide as G
-    curve = {"*": np.array([1.0, 2, 4, 8, 12, 24, 48, 72, 96, 120])}     # 30% book within 8 hours
-    r = {"kind": "x", "capacity": 20, "sold_out": True, "so_h": 8.0, "waitlist_max": 2}
-    assert round(G._turned_away(r, curve), 1) == round(20 * 0.4 / 0.6, 1)   # 4 of 10 book within 8 h
-    assert G._turned_away(dict(r, so_h=200.0), curve) == 20                    # capped at one more session
-    assert G._turned_away(dict(r, sold_out=False), curve) == 0
+def test_kinds_and_times_the_range_does_not_offer():
+    f, okv, firsts = _market()
+    # the far venue's session becomes advanced match play at 9 AM Saturday: a kind nobody in range runs
+    far = f["fid"] == 3
+    f.loc[far, "fgroup"], f.loc[far, "lvl"] = "Match play", "advanced"
+    f.loc[far, "starts_at"] = f.loc[far, "starts_at"] + pd.Timedelta(days=4) - pd.Timedelta(hours=9)
+    okv = _travellers(f, okv, n=12)
+    g = GD.build(f, okv, firsts, {9: SITE, 1: A, 2: B, 3: FAR}, date(2026, 11, 30), {"venues": {}})["venues"]["9"]
+    new = g["market"]["new"]
+    assert new and new[0]["kind"] == "Advanced match play" and new[0]["players"] == 12
+    assert any(s["kind"] == "Advanced match play" for s in g["week"]["sessions"])
+    # Runway's learn to play runs 15% full every week: over-supplied
+    assert any(r["kind"].endswith("learn to play") for r in g["market"]["over"])
