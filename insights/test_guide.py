@@ -95,10 +95,13 @@ def test_players_who_travel_past_the_site_make_the_week():
     assert m["playAt"]["venue"] == "Far Away" and m["inRange"]["venue"] == "Real Dill"
     s = g["week"]["sessions"]
     i = next(x for x in s if x["kind"].startswith("Intermediate"))
-    assert i["type"] == "expand" and i["price"] == 25
-    # Real Dill's players who go 13 km to Runway's Tuesday advanced social: the site is 8 km from them
-    assert any(x["kind"].startswith("Advanced") and x["players"] == 7 for x in s)
-    assert sum(x["courts"] for x in s if x["hm"] == "18:00") <= 4     # a court kept for hire
+    # run like Real Dill's at that time: 4 courts, 16 places, 2 hours, $25
+    assert i["type"] == "expand" and (i["courts"], i["places"], i["hours"], i["price"]) == (4, 16, 2.0, 25)
+    assert i["like"]["venue"] == "Real Dill"
+    # Real Dill's players who go 13 km to Runway's Tuesday advanced social count
+    # (the site is 8 km from them), but the 4 courts it needs aren't free that evening
+    assert any(r["kind"].startswith("Advanced") and r["players"] == 7 for r in g["market"]["expand"])
+    assert sum(x["courts"] for x in s if x["dow"] == 1) <= 4     # a court kept for hire
 
 
 def test_kinds_and_times_the_range_does_not_offer():
