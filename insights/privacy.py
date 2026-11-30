@@ -114,6 +114,9 @@ COUNTS = [
     "figures.guide.venues.*.players.newWeekly[].players", "figures.guide.venues.*.players.travel[].players",
     "figures.guide.venues.*.groups.players", "figures.guide.venues.*.groups.list[].size",
     "figures.guide.venues.*.elsewhere[].players", "figures.guide.venues.*.levelGap[].players",
+    "figures.guide.venues.*.market.expand[].players", "figures.guide.venues.*.market.expand[].fromArea", "figures.guide.venues.*.market.expand[].playAt.players", "figures.guide.venues.*.market.gap[].players", "figures.guide.venues.*.market.gap[].fromArea", "figures.guide.venues.*.market.gap[].playAt.players",
+    "figures.guide.venues.*.market.new[].players", "figures.guide.venues.*.market.new[].fromArea", "figures.guide.venues.*.market.new[].playAt.players", "figures.guide.venues.*.market.over[].players", "figures.guide.venues.*.market.over[].fromArea", "figures.guide.venues.*.market.over[].playAt.players",
+    "figures.guide.venues.*.week.sessions[].players", "figures.guide.venues.*.week.sessions[].fromArea", "figures.guide.venues.*.week.sessions[].playAt.players",
 ]
 
 # (rate path, base path), both relative to the same parent object. The rate is
