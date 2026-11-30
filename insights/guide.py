@@ -451,8 +451,11 @@ def market(x, o, g, home, site, near, vmap, weeks):
     gg = g[~g["title"].map(_junior)].assign(band=lambda d: d["_h"].astype(int).map(_band))
     offered = set(gg["kind"])
     cells = {}
+    rg = dict(tuple(reg.groupby(key)))
     for k, a in pc.groupby(key):
-        r = reg[(reg["_dow"] == k[0]) & (reg["band"] == k[1]) & (reg["kind"] == k[2])]
+        r = rg.get(k)
+        if r is None or r.empty:
+            continue
         where = r.groupby("fid")["pbp_user_id"].nunique().sort_values(ascending=False)
         top = None
         if len(where) and where.iloc[0] >= MIN_N:
@@ -469,14 +472,18 @@ def market(x, o, g, home, site, near, vmap, weeks):
                                  "perWeek": 0.0, "fill": None, "hm": a["_hm"].mode().iloc[0], "playAt": None})
         wl = a["waitlist_max"].dropna() if "waitlist_max" in a else pd.Series(dtype=float)
         so = a.loc[a["sold_out"].astype(bool), "so_h"].dropna() if "so_h" in a else pd.Series(dtype=float)
-        best = a.groupby("sid").agg(fill=("fill", "mean"), fid=("fid", "first"), title=("title", "last"),
-                                    hm=("_hm", "first")).sort_values("fill", ascending=False)
+        # the fullest series in range at this time (sessions not yet matched to a
+        # series stand on their own)
+        best = (a.assign(_s=a["sid"].astype(object).where(a["sid"].notna(), a["session_key"]))
+                 .groupby("_s").agg(fill=("fill", "mean"), fid=("fid", "first"), title=("title", "last"),
+                                    hm=("_hm", "first"))
+                 .dropna(subset=["fid"]).sort_values("fill", ascending=False, na_position="last"))
         c.update({"supply": float(a["capacity"].sum()) / weeks, "perWeekRange": len(a) / weeks,
-                  "rangeFill": 100 * float(a["fill"].mean()),
+                  "rangeFill": 100 * float(a["fill"].mean()) if a["fill"].notna().any() else None,
                   "waitlist": int(wl.max()) if len(wl) and wl.max() > 0 else 0,
                   "soldOutDaysAhead": _r1(so.median() / 24) if len(so) >= 2 else None,
-                  "inRange": {"venue": vmap[int(best["fid"].iloc[0])]["name"], "title": best["title"].iloc[0],
-                              "hm": best["hm"].iloc[0], "fill": _r1(100 * best["fill"].iloc[0])}})
+                  "inRange": ({"venue": vmap.get(int(best["fid"].iloc[0]), {}).get("name"), "title": best["title"].iloc[0],
+                               "hm": best["hm"].iloc[0], "fill": _r1(100 * best["fill"].iloc[0])} if len(best) else None)})
     rows = []
     for c in cells.values():
         c.setdefault("supply", 0.0)
