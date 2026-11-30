@@ -114,3 +114,17 @@ def test_kinds_and_times_the_range_does_not_offer():
     assert any(s["kind"] == "Advanced match play" for s in g["week"]["sessions"])
     # Runway's learn to play runs 15% full every week: over-supplied
     assert any(r["kind"].endswith("learn to play") for r in g["market"]["over"])
+
+
+def test_sessions_not_matched_to_a_series_still_count(monkeypatch):
+    import guide as G
+    f, okv, firsts = _market()
+    okv = _travellers(f, okv)
+    orig = G.FG._series
+    def nosid(df):
+        x = orig(df)
+        x.loc[x["fid"] == 2, "sid"] = None
+        return x
+    monkeypatch.setattr(G.FG, "_series", nosid)
+    g = G.build(f, okv, firsts, {9: SITE, 1: A, 2: B, 3: FAR}, date(2026, 11, 30), {"venues": {}})["venues"]["9"]
+    assert g["market"]["expand"][0]["inRange"]["venue"] == "Real Dill"
