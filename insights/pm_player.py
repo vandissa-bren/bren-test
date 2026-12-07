@@ -156,9 +156,9 @@ def _place(x, k, has_d, theta):
     if x["pOpen"][k]:
         return "open"                                 # all levels / no floor: no pull up
     if x["wE"][k] > 0:
-        return "pulled"                               # below its lower edge, 3+ visits
+        return "pulled"                               # below its lower edge: 3+ visits, or stronger rooms add up
     if theta < x["pLo"][k]:
-        return "below"                                # below the edge, under 3 visits
+        return "below"                                # below the edge, too few visits to stronger rooms
     if theta > 2 * x["pVal"][k] - x["pLo"][k]:
         return "above"
     return "inside"
