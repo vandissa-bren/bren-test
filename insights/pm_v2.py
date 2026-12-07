@@ -78,7 +78,15 @@ CFG = dict(
     sure_sd=0.40, room_runs=8,
     centre_cap=2.0,                            # most the room middles together can weigh (see solve)
     label_anchor_n=3, label_shrink=5,          # venue label offset: sessions with 3+ DUPR players, shrunk to the city's
+    # (7 Dec 2026) what a player books counts for more the more they book:
+    label_n0=3, label_cap=12,                  # labels' weight grows with the weekly sessions behind them
+                                               # (3 = the old flat weight, up to 4x at 12)
+    self_with_dupr=0.25,                       # a self-rating beside a DUPR is an old claim DUPR has replaced
+    edge_pool=True, edge_share=0.33,           # visits below the edges of stronger rooms add up across
+                                               # sessions: 3+ of them, a third or more of all visits
 )
+# the settings before 7 Dec 2026, run beside the new ones in every build's tests
+CFG_BEFORE = dict(CFG, label_n0=None, self_with_dupr=1.0, edge_pool=False)
 SETTINGS = dict(CFG)
 BINS = [0, 2.5, 3.0, 3.5, 4.0, 9]
 BIN_LABELS = ["below 2.5", "2.5–3.0", "3.0–3.5", "3.5–4.0", "4.0+"]
@@ -252,7 +260,7 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
     sv = self_cal["values"].reindex(pids).to_numpy()
     has_s = ~np.isnan(sv)
     s_val = self_cal["a"] + self_cal["b"] * (np.nan_to_num(sv) - 3.0)
-    wS = np.where(has_s, 1 / c["sS"] ** 2, 0.0)
+    wS = np.where(has_s, 1 / c["sS"] ** 2, 0.0) * np.where(has_d, c.get("self_with_dupr", 1.0), 1.0)
 
     coach = np.isin(pids, list(self_cal.get("coaches", set())))
     # a likely coach's coached sessions say nothing about how they play: they
@@ -264,6 +272,15 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
     lm = label_mid[vs]
     ok = ~np.isnan(lm) & ~coaching
     lab_w = np.bincount(vi[ok], weights=rec[ok], minlength=P)
+    # how many weekly sessions (recency-weighted, each counted once however
+    # often) the labels come from
+    pair_lab = np.zeros(len(pkeys), bool)
+    pair_lab[pinv[ok]] = True
+    lab_n = np.bincount(pair_player[pair_lab], weights=np.minimum(pair_rho[pair_lab], 1.0), minlength=P)
+    if c.get("label_n0"):
+        lab_scale = np.clip(lab_n / c["label_n0"], 1 / c["label_n0"], c["label_cap"] / c["label_n0"])
+    else:
+        lab_scale = np.ones(P)
     venue_ids = np.unique(venue_of_s)
     lab_off = pd.Series(0.0, index=venue_ids)
 
@@ -334,7 +351,8 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
         th_lab = np.where(lab_w > 0, lab_x / np.maximum(lab_w, 1e-12), np.nan)
         venue_lvl = pd.Series(theta).groupby(home).median()
         fallback = pd.Series(home).map(venue_lvl).fillna(c["city"]).to_numpy()
-        wL = np.where(lab_w > 0, 1 / c["sL"] ** 2, 1 / c["sV"] ** 2) * np.where(has_d, c["label_with_dupr"], 1.0)
+        wL = (np.where(lab_w > 0, lab_scale / c["sL"] ** 2, 1 / c["sV"] ** 2)
+              * np.where(has_d, c["label_with_dupr"], 1.0))
         lab_val = np.where(lab_w > 0, th_lab, fallback)
 
         # rooms: a room says a player's level is within its range. Inside it, a
@@ -367,8 +385,20 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
             tot_c = np.bincount(pair_player, weights=w_c, minlength=P)
             w_c = w_c * np.minimum(1.0, c["centre_cap"] / np.maximum(tot_c, 1e-9))[pair_player]
         # the firm pull up is for players who KEEP COMING BACK to a stronger room
-        w_e = np.where(okp & ~np.isnan(edge) & (pair_visits >= c["edge_visits"]) & ~pair_coaching,
-                       base / c["s_edge"] ** 2, 0.0)
+        below = okp & ~np.isnan(edge) & ~pair_coaching
+        if c.get("edge_pool"):
+            # ...or who keep coming to stronger rooms in general: visits below
+            # the edges of all their rooms add up, if there are 3+ of them and
+            # they're a third or more of all their visits. Each room then pulls
+            # in step with its own visits (a full pull from 3).
+            pooled = np.bincount(pair_player[below], weights=pair_visits[below], minlength=P)
+            all_v = np.bincount(pair_player, weights=pair_visits, minlength=P)
+            pool_ok = (pooled >= c["edge_visits"]) & (pooled >= c["edge_share"] * np.maximum(all_v, 1))
+            scale = np.where(pair_visits >= c["edge_visits"], 1.0,
+                             np.where(pool_ok[pair_player], pair_visits / c["edge_visits"], 0.0))
+        else:
+            scale = (pair_visits >= c["edge_visits"]).astype(float)
+        w_e = np.where(below, base * scale / c["s_edge"] ** 2, 0.0)
         wR = np.bincount(pair_player, weights=w_c + w_e, minlength=P)
         xR = np.bincount(pair_player, weights=w_c * np.nan_to_num(val) + w_e * np.nan_to_num(edge), minlength=P)
 
@@ -392,7 +422,7 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
             # the last round's evidence, for each player's breakdown (pm_player.py):
             # level ~= (wD*dT + sum over pairs (wC*val + wE*edge) + wL*lab + wS*self) / prec
             "x": {"wD": wD, "dT": d_target, "sD": sD, "hasD": has_d, "wS": wS, "self": s_val, "hasS": has_s,
-                  "selfRaw": sv, "wL": wL, "lab": lab_val, "labOwn": lab_w > 0, "prec": prec, "new": new,
+                  "selfRaw": sv, "wL": wL, "lab": lab_val, "labOwn": lab_w > 0, "labN": lab_n, "prec": prec, "new": new,
                   "pPlayer": pair_player, "pSeries": ser_codes[pkeys % len(ser_codes)], "pVisits": pair_visits,
                   "pRoom": pair_room, "pVal": val, "pLo": lo, "pEdge": edge, "wC": w_c, "wE": w_e,
                   "pOpen": pair_obot, "grpOff": grp_off[pair_grp], "pCoaching": pair_coaching}}
@@ -428,7 +458,7 @@ def rooms(T: pd.DataFrame, d: pd.DataFrame, sess: pd.DataFrame, cfg=CFG):
 
 
 # ── tests ─────────────────────────────────────────────────────────────────────
-def forward_test(d, sess, h, self_cal, end, weeks=4):
+def forward_test(d, sess, h, self_cal, end, weeks=4, cfg=CFG):
     """Fit as of `weeks` ago; did DUPRs then move the way the PM level said?"""
     cut = pd.Timestamp(end) - pd.Timedelta(weeks=weeks)
     d0 = d[d["starts_at"] <= cut]
@@ -436,7 +466,7 @@ def forward_test(d, sess, h, self_cal, end, weeks=4):
         return None
     s0 = sess[sess.index.isin(set(d0["session_key"]))]
     dn0 = dupr_now(h, cut)
-    T0, _ = solve(d0, s0, dn0, self_cal, asof=cut)
+    T0, _ = solve(d0, s0, dn0, self_cal, asof=cut, cfg=cfg)
     later = h[h["at"] > cut + pd.Timedelta(days=7)].groupby("pbp_user_id")["v"].last()
     both = T0.join(dn0[["dupr"]], how="inner").join(later.rename("after"), how="inner").dropna(subset=["dupr", "after"])
     if len(both) < 25:
@@ -458,7 +488,7 @@ def forward_test(d, sess, h, self_cal, end, weeks=4):
     }
 
 
-def hidden_test(d, sess, dn, self_cal, folds=5, seed=13):
+def hidden_test(d, sess, dn, self_cal, folds=5, seed=13, cfg=CFG):
     keys = dn.index[dn["dupr"].notna()].intersection(d["pbp_user_id"].unique()).to_numpy()
     if len(keys) < 25:
         return None
@@ -466,7 +496,7 @@ def hidden_test(d, sess, dn, self_cal, folds=5, seed=13):
     rows = []
     for f in range(folds):
         hold = frozenset(perm[f::folds].tolist())
-        T, _ = solve(d, sess, dn, self_cal, hide=hold)
+        T, _ = solve(d, sess, dn, self_cal, hide=hold, cfg=cfg)
         for p in hold:
             rows.append((p, dn.at[p, "dupr"], T.at[p, "level"], dn.at[p, "months"]))
     o = pd.DataFrame(rows, columns=["p", "truth", "est", "months"])
@@ -504,17 +534,8 @@ def _protect(total, parts: dict, exact=False):
     return out
 
 
-def _privacy(sm: dict) -> dict:
-    sm["kinds"] = _protect(sm["players"], sm["kinds"], exact=True)
-    sm.update(_protect(sm["players"], {"sure": sm["sure"], "regulars": sm["regulars"]}))
-    sm.update(_protect(sm["regulars"], {"regularsSure": sm["regularsSure"]}))
-    for k, row in sm["mix"].items():
-        tot = sm["kinds"].get(k)
-        cells = _protect(tot, {i: v for i, v in enumerate(row)}, exact=True)
-        sm["mix"][k] = [cells[i] for i in range(len(row))]
-    v = sm["vsDupr"]
-    v.update(_protect(v["players"], {"above": v["above"], "below": v["below"], "within": v["within"]}, exact=True))
-    f = sm["tests"].get("forward")
+def _tests_privacy(t: dict):
+    f = t.get("forward")
     if f:
         parts = _protect(f["players"], {"above": f["above"]["players"], "below": f["below"]["players"],
                                         "near": f["near"]["players"]})
@@ -526,11 +547,26 @@ def _privacy(sm: dict) -> dict:
         f.update(_protect(f["movers"], {"called": f["called"]}))
         if f["called"] is None:
             f["hitPct"] = None
-    hd = sm["tests"].get("hidden")
+    hd = t.get("hidden")
     if hd:
         hd["fresh"].update(_protect(hd["players"], {"players": hd["fresh"]["players"]}))
         if hd["fresh"]["players"] is None:
             hd["fresh"]["within50"] = None
+
+
+def _privacy(sm: dict) -> dict:
+    sm["kinds"] = _protect(sm["players"], sm["kinds"], exact=True)
+    sm.update(_protect(sm["players"], {"sure": sm["sure"], "regulars": sm["regulars"]}))
+    sm.update(_protect(sm["regulars"], {"regularsSure": sm["regularsSure"]}))
+    for k, row in sm["mix"].items():
+        tot = sm["kinds"].get(k)
+        cells = _protect(tot, {i: v for i, v in enumerate(row)}, exact=True)
+        sm["mix"][k] = [cells[i] for i in range(len(row))]
+    v = sm["vsDupr"]
+    v.update(_protect(v["players"], {"above": v["above"], "below": v["below"], "within": v["within"]}, exact=True))
+    _tests_privacy(sm["tests"])
+    if sm["tests"].get("before"):
+        _tests_privacy(sm["tests"]["before"])
     return sm
 
 
@@ -583,7 +619,10 @@ def fit(m: pd.DataFrame, s: pd.DataFrame, ratelog, frm, to, self_cal_ab=None, de
         "groups": meta["groups"], "selfCal": {"a": _r(a, 3), "b": _r(b, 3)},
         "rooms": sorted(room_list, key=lambda r: -abs(r["gap"] or 0)),
         "venues": venues,
-        "tests": {"forward": forward_test(d, sess, h, cal, end), "hidden": hidden_test(d, sess, dn, cal)},
+        "tests": {"forward": forward_test(d, sess, h, cal, end), "hidden": hidden_test(d, sess, dn, cal),
+                  # the same tests with the settings before 7 Dec 2026, to compare
+                  "before": {"forward": forward_test(d, sess, h, cal, end, cfg=CFG_BEFORE),
+                             "hidden": hidden_test(d, sess, dn, cal, cfg=CFG_BEFORE)}},
         "settings": SETTINGS,
     }
     summary = _privacy(summary)
