@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""
+played_roster_probe.py  --  9 Dec 2026
+
+The re-read of played rosters read nothing on 8 and 9 Dec: every roster came
+back EMPTY (not refused), while the roster job still reads upcoming sessions.
+An expired sign-in would be refused (401/403), not empty, so this checks
+whether PlayByPoint has stopped showing who played once a session is over.
+
+It reads, with the same sign-in and the same call as both jobs:
+  upcoming   sessions today and tomorrow we already have players for
+  yesterday  sessions played yesterday we had players for
+  last week  sessions played 7 days ago we had players for
+and prints, per group, how many came back with players, empty or refused, and
+the SHAPE of an empty answer (its field names), in case PlayByPoint now says
+why. Counts and field names only: never ids, names or ratings. Always exits 0.
+
+Env: SUPABASE_URL, SUPABASE_KEY (service), PBP_COOKIES_JSON, PROBE_N (default 15).
+"""
+import asyncio
+import collections
+import json
+import os
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from extract_thejar import PlayByPointAPI  # noqa: E402
+
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://stwohmddmdwttasbyblt.supabase.co").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_KEY", "")
+N = int(os.environ.get("PROBE_N", "15"))
+
+
+def shape(v, depth=0):
+    """Field names and value types only."""
+    if isinstance(v, dict):
+        return {k: shape(x, depth + 1) for k, x in v.items()} if depth < 2 else "{…}"
+    if isinstance(v, list):
+        return [shape(v[0], depth + 1)] if v else []
+    return type(v).__name__
+
+
+async def sessions_on(client, dates):
+    """Up to N sessions on these dates that we have player sightings for."""
+    r = await client.get(f"{SUPABASE_URL}/rest/v1/roster_sightings",
+                         params={"select": "session_key,lesson_id", "session_date": f"in.({','.join(dates)})",
+                                 "lesson_id": "not.is.null", "limit": "5000"},
+                         headers={"apikey": SUPABASE_KEY})
+    if r.status_code not in (200, 206):
+        print(f"  reading roster_sightings: HTTP {r.status_code}")
+        return []
+    seen = collections.Counter(x["lesson_id"] for x in r.json())
+    # the sessions with the most players we saw: the likeliest to show some
+    return [lid for lid, _ in seen.most_common(N)]
+
+
+async def main():
+    try:
+        d = json.loads(os.environ.get("PBP_COOKIES_JSON", "")) or {}
+    except Exception:
+        d = {}
+    cookies, user_id = d.get("cookies") or {}, d.get("user_id") or 0
+    if not cookies or not SUPABASE_KEY:
+        print("Missing PBP_COOKIES_JSON or SUPABASE_KEY")
+        return
+    today = datetime.now(ZoneInfo("Australia/Melbourne")).date()
+    iso = lambda k: (today + timedelta(days=k)).isoformat()
+    groups = {"upcoming (today, tomorrow)": [iso(0), iso(1)], "played yesterday": [iso(-1)],
+              "played 7 days ago": [iso(-7)]}
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        picked = {g: await sessions_on(client, ds) for g, ds in groups.items()}
+    async with PlayByPointAPI(cookies=cookies, club_slug="thejar") as api:
+        api._user_id = user_id
+        for g, lids in picked.items():
+            c, shapes = collections.Counter(), collections.Counter()
+            for lid in lids:
+                try:
+                    rd = await api._get_json("/api/public/clinics/lesson_players",
+                                             params={"lesson_id": lid, "rating_provider": "dupr"})
+                    users = (rd or {}).get("users", []) if isinstance(rd, dict) else []
+                    if users:
+                        c["with players"] += 1
+                    else:
+                        c["empty"] += 1
+                        shapes[json.dumps(shape(rd), sort_keys=True)] += 1
+                except Exception as e:
+                    m = re.search(r"\b(\d{3}) ", str(e)[:40])
+                    c[f"refused HTTP {m.group(1)}" if m else f"refused {type(e).__name__}"] += 1
+                await asyncio.sleep(0.4)
+            print(f"{g}: {len(lids)} sessions read -> {dict(c)}")
+            for s, n in shapes.most_common(3):
+                print(f"    empty answer shape ({n}x): {s}")
+    print("If upcoming come back with players and played ones come back empty, PlayByPoint "
+          "no longer shows who played once a session is over.")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
