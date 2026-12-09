@@ -26,6 +26,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent))
 from extract_thejar import PlayByPointAPI, _extract_react_props_from_html
+from player_ids import avatar_id  # PlayByPoint stopped sending roster ids, 8 Dec 2026
 from league_rosters import read_league_rosters
 
 
@@ -578,7 +579,7 @@ async def read_roster(api, lesson_id) -> list[dict] | None:
     except Exception:
         return None
     return [
-        {"id": u.get("id"), "name": u.get("name"), "initials": u.get("name_initials"),
+        {"id": u.get("id") or avatar_id(u.get("avatar")), "name": u.get("name"), "initials": u.get("name_initials"),
          "avatar": u.get("avatar") or "", "rating": u.get("rating")}
         for u in (rd or {}).get("users", []) if isinstance(u, dict)
     ]
@@ -1011,7 +1012,7 @@ async def scrape_pbp_venue(
                                 )
                                 roster = [
                                     {
-                                        "id": u.get("id"),
+                                        "id": u.get("id") or avatar_id(u.get("avatar")),
                                         "name": u.get("name"),
                                         "initials": u.get("name_initials"),
                                         "avatar": u.get("avatar") or "",
