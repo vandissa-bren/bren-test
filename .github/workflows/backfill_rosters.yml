@@ -1,0 +1,36 @@
+name: Backfill Rosters
+# Run by hand, once. Records who played in the sessions of the 8-9 Dec 2026
+# gap (PlayByPoint stopped sending player ids). See backfill_rosters.py.
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: 'First day (YYYY-MM-DD)'
+        default: '2026-12-07'
+      to:
+        description: 'Last day (YYYY-MM-DD); blank = yesterday'
+        default: ''
+      dry:
+        description: 'Dry run: read and count, write nothing (1 = yes)'
+        default: '1'
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install httpx curl_cffi python-dotenv loguru rich typer tenacity
+      - name: Backfill
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          PBP_COOKIES_JSON: ${{ secrets.PBP_COOKIES_JSON }}
+          BACKFILL_FROM: ${{ github.event.inputs.from }}
+          BACKFILL_TO: ${{ github.event.inputs.to }}
+          BACKFILL_DRY: ${{ github.event.inputs.dry }}
+        run: python backfill_rosters.py
