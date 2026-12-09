@@ -103,6 +103,20 @@ async def main():
                 stats[v]["list has players"] += 1
                 continue
             stats[v]["list empty"] += 1
+            # (9 Dec, second run) the site asks WITHOUT rating_provider=dupr; and
+            # The Jar HQ rates by NPRP. Does either bring the players back?
+            for label, params in (("no rating_provider", {"lesson_id": p["lesson_id"]}),
+                                  ("rating_provider=nprp", {"lesson_id": p["lesson_id"], "rating_provider": "nprp"})):
+                try:
+                    rd2 = await api._get_json("/api/public/clinics/lesson_players", params=params)
+                    u2 = (rd2 or {}).get("users") or [] if isinstance(rd2, dict) else []
+                    stats[v][f"{label}: with players" if u2 else f"{label}: still empty"] += 1
+                    if u2:
+                        stats[v][f"{label}: players"] += len(u2)
+                        own_fields[v]["player fields " + json.dumps(sorted(u2[0].keys()))] += 1
+                except Exception:
+                    stats[v][f"{label}: failed"] += 1
+                await asyncio.sleep(0.3)
             if not p["slug"]:
                 stats[v]["no programme page"] += 1
                 continue
@@ -132,8 +146,9 @@ async def main():
         print(f"{v}: {dict(stats[v])}")
         for path, n in where[v].most_common(4):
             print(f"    people found at {path} ({n}x)")
-        for f, n in own_fields[v].most_common(1):
-            print(f"    the session's own fields: {f}")
+        for f, n in own_fields[v].most_common(3):
+            if f.startswith("player fields"):
+                print(f"    {f}")
 
 
 if __name__ == "__main__":
