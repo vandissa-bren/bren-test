@@ -250,6 +250,7 @@ async def main():
         run_at = datetime.now(timezone.utc).isoformat()
         observations, spot_updates, inv_observations, failures, empty, withppl = [], [], [], 0, 0, 0
         hidden, hidden_venues = 0, set()
+        by_venue = {}                             # venue -> [hidden, with players], for the log
         read_ok = {}                              # lesson_id -> players, for take_in_claimed
         # One shared client session for all lesson_players calls.
         async with PlayByPointAPI(cookies=cookies, club_slug="thejar", **kw) as api:
@@ -267,9 +268,11 @@ async def main():
                     # session as empty, so it's left as the listing has it.
                     hidden += 1
                     hidden_venues.add(t["row_id"])
+                    by_venue.setdefault(t["row_id"], [0, 0])[0] += 1
                     continue
                 read_ok[str(t["lesson_id"])] = players
                 if players:
+                    by_venue.setdefault(t["row_id"], [0, 0])[1] += 1
                     withppl += 1
                 else:
                     empty += 1
@@ -441,6 +444,11 @@ async def main():
         if hidden:
             print(f"Rosters hidden: {hidden} sessions at {len(hidden_venues)} venues came back empty "
                   f"while their listing counts bookings; left as listed")
+            # which venues, and whether they hide every roster or only some
+            # (sessions with bookings: hidden / shown with players)
+            for v, (hid, shown) in sorted(by_venue.items(), key=lambda kv: -kv[1][0]):
+                if hid:
+                    print(f"    {v}: {hid} hidden, {shown} shown")
         print("=" * 56)
         print(f"CAPTURE SUMMARY  sessions={len(targets)}  read_ok={withppl + empty + hidden}  "
               f"with_players={withppl}  empty={empty}  hidden={hidden}  read_failed={failures}  "
