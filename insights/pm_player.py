@@ -155,8 +155,8 @@ def _place(x, k, has_d, theta):
         return "noroom"                               # too few others with a level
     if x["pOpen"][k]:
         return "open"                                 # all levels / no floor: no pull up
-    if x["wE"][k] > 0:
-        return "pulled"                               # below its lower edge: 3+ visits, or stronger rooms add up
+    if x["wE"][k] > 0 or (has_d and x["wC"][k] > 0):
+        return "pulled"                               # stronger than them: pulls them up
     if theta < x["pLo"][k]:
         return "below"                                # below the edge, too few visits to stronger rooms
     if theta > 2 * x["pVal"][k] - x["pLo"][k]:
@@ -190,7 +190,8 @@ def breakdown(meta: dict, T: pd.DataFrame) -> dict:
             sessions.append(row)
             if w > 0:
                 terms.append({"k": "room", "s": row["s"], "x": row["x"], "share": row["share"],
-                              "mode": "edge" if we > wc else "centre", "visits": row["visits"],
+                              "mode": "edge" if we > wc else ("up" if x["hasD"][i] else "centre"),
+                              "visits": row["visits"],
                               "room": row["room"], "edge": row["edge"]})
         if x["wL"][i] > 0:
             terms.append({"k": "labels" if x["labOwn"][i] else "venue", "x": _r(x["lab"][i]),
