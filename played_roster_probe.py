@@ -13,7 +13,8 @@ It reads, with the same sign-in and the same call as both jobs:
   last week  sessions played 7 days ago we had players for
 and prints, per group, how many came back with players, empty or refused, and
 the SHAPE of an empty answer (its field names), in case PlayByPoint now says
-why. Counts and field names only: never ids, names or ratings. Always exits 0.
+why, and (9 Dec, second run) the field names of a player and how many come
+without an id: both jobs drop players with no id. Counts and field names only: never ids, names or ratings. Always exits 0.
 
 Env: SUPABASE_URL, SUPABASE_KEY (service), PBP_COOKIES_JSON, PROBE_N (default 15).
 """
@@ -78,7 +79,7 @@ async def main():
     async with PlayByPointAPI(cookies=cookies, club_slug="thejar") as api:
         api._user_id = user_id
         for g, lids in picked.items():
-            c, shapes = collections.Counter(), collections.Counter()
+            c, shapes, ushape = collections.Counter(), collections.Counter(), collections.Counter()
             for lid in lids:
                 try:
                     rd = await api._get_json("/api/public/clinics/lesson_players",
@@ -86,6 +87,11 @@ async def main():
                     users = (rd or {}).get("users", []) if isinstance(rd, dict) else []
                     if users:
                         c["with players"] += 1
+                        with_id = sum(1 for u in users if isinstance(u, dict) and u.get("id") is not None)
+                        c["players with an id"] += with_id
+                        c["players without an id"] += len(users) - with_id
+                        for u in users[:3]:
+                            ushape[json.dumps(sorted(u.keys()) if isinstance(u, dict) else type(u).__name__)] += 1
                     else:
                         c["empty"] += 1
                         shapes[json.dumps(shape(rd), sort_keys=True)] += 1
@@ -96,6 +102,8 @@ async def main():
             print(f"{g}: {len(lids)} sessions read -> {dict(c)}")
             for s, n in shapes.most_common(3):
                 print(f"    empty answer shape ({n}x): {s}")
+            for s, n in ushape.most_common(3):
+                print(f"    a player's fields ({n}x): {s}")
     print("If upcoming come back with players and played ones come back empty, PlayByPoint "
           "no longer shows who played once a session is over.")
 
