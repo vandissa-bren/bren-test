@@ -85,8 +85,14 @@ CFG = dict(
     edge_pool=True, edge_share=0.33,           # visits below the edges of stronger rooms add up across
                                                # sessions: 3+ of them, a third or more of all visits
 )
-# the settings before 7 Dec 2026, run beside the new ones in every build's tests
-CFG_BEFORE = dict(CFG, label_n0=None, self_with_dupr=1.0, edge_pool=False)
+# (8 Dec 2026) the PM level is a player's true level, not a copy of their DUPR:
+# for a player WITH a DUPR, every room stronger than them is evidence they play
+# at its level, weighted by visits and recency (a one-off counts half), not just
+# rooms they are far below. Rooms weaker than them still say nothing (strong
+# players play down with friends).
+CFG.update(room_up=True, up_k=1.0, up_cap=50.0)
+# the settings before 8 Dec 2026, run beside the new ones in every build's tests
+CFG_BEFORE = dict(CFG, room_up=False)
 SETTINGS = dict(CFG)
 BINS = [0, 2.5, 3.0, 3.5, 4.0, 9]
 BIN_LABELS = ["below 2.5", "2.5–3.0", "3.0–3.5", "3.5–4.0", "4.0+"]
@@ -377,6 +383,17 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
         # pull up below the edge moves them. A player without one has little
         # else to go on, so the middle pulls both ways.
         w_c = np.where(has_d[pair_player] | pair_coaching, 0.0, w_c)
+        # ...except, from 8 Dec 2026, a room STRONGER than a player with a
+        # DUPR: they play at its level, so it pulls them up to its middle,
+        # each weekly session by its visits and recency (base), as much as a
+        # room's spread allows; all such rooms together at most up_cap.
+        if c.get("room_up"):
+            up = okp & has_d[pair_player] & ~pair_coaching & ~pair_obot & (val > th_p)
+            w_up = np.where(up, base * c["up_k"] / grp_sd[pair_grp] ** 2 * robust, 0.0)
+            tot_u = np.bincount(pair_player, weights=w_up, minlength=P)
+            w_up = w_up * np.minimum(1.0, c["up_cap"] / np.maximum(tot_u, 1e-9))[pair_player]
+        else:
+            w_up = np.zeros(len(val))
         # the middles of the rooms a player shares with the same people aren't
         # separate pieces of evidence: cap their total, so a player in many
         # sessions isn't squeezed to their venue's middle (labels and their
@@ -399,6 +416,11 @@ def solve(d, sess, dn: pd.DataFrame, self_cal, hide=frozenset(), asof=None, cfg=
         else:
             scale = (pair_visits >= c["edge_visits"]).astype(float)
         w_e = np.where(below, base * scale / c["s_edge"] ** 2, 0.0)
+        if c.get("room_up"):
+            # a player with a DUPR is pulled to the middle of stronger rooms
+            # instead of only to their edges
+            w_e = np.where(has_d[pair_player], 0.0, w_e)
+            w_c = w_c + w_up
         wR = np.bincount(pair_player, weights=w_c + w_e, minlength=P)
         xR = np.bincount(pair_player, weights=w_c * np.nan_to_num(val) + w_e * np.nan_to_num(edge), minlength=P)
 
