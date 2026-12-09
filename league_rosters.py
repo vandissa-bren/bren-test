@@ -31,6 +31,8 @@ import os
 import httpx
 from rich.console import Console
 
+from player_ids import Resolver
+
 console = Console()
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://stwohmddmdwttasbyblt.supabase.co")
@@ -50,6 +52,11 @@ async def _rpc(client: httpx.AsyncClient, name: str, body: dict):
     if resp.status_code != 200:
         raise RuntimeError(f"{name}: HTTP {resp.status_code} {resp.text[:200]}")
     return resp.json()
+
+
+# Puts each player's id back (PlayByPoint stopped sending it, 8 Dec 2026);
+# loaded at the start of read_league_rosters
+_IDS = None
 
 
 def _player(u: dict) -> dict | None:
@@ -74,7 +81,7 @@ async def read_night(api, lesson_id) -> list[dict] | None:
     users = (rd or {}).get("users") if isinstance(rd, dict) else None
     if not isinstance(users, list):
         return None
-    return [p for p in (_player(u) for u in users) if p]
+    return [p for p in (_player(u) for u in (_IDS or Resolver()).with_ids(users)) if p]
 
 
 async def read_ratings(api, pbp_user_id: int) -> list[dict] | None:
@@ -94,7 +101,8 @@ def _due_ids(due) -> list[int]:
     for r in due or []:
         v = r.get("pbp_user_id") if isinstance(r, dict) else r
         try:
-            out.append(int(v))
+            if int(v) >= 0:         # a stand-in id (player_ids, < 0) has no PlayByPoint page
+                out.append(int(v))
         except (TypeError, ValueError):
             pass
     return out
@@ -148,6 +156,8 @@ async def read_league_rosters(cookies: dict, user_id: int, api_factory, slug: st
         return
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
+            global _IDS
+            _IDS = await Resolver.load(client, SUPABASE_URL.rstrip("/"), SUPABASE_KEY)
             # 28 Oct 2026: a failed league list no longer stops the
             # tournament read and the ratings behind it
             try:
