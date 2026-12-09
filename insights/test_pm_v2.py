@@ -190,17 +190,10 @@ def test_a_venue_with_no_duprs_keeps_its_spread():
     assert (a - b).abs().mean() < 0.18
 
 
-def test_many_different_stronger_sessions_add_up():
-    """A player with a 2.5 DUPR who books stronger sessions all over town, once
-    or twice each, never three times at one: each session alone is too few
-    visits to count, but together they are the same evidence as one weekly
-    habit (7 Dec 2026). The new settings pull them up; the old ones didn't."""
+def _with_player(rows_fn, rating=2.487):
     m, s, rl, truth = world()
-    pid, rows = 77777, []
-    picks = [(v, b, w) for v in (101, 102, 103, 104, 105, 106) for b in (1, 2) for w in (0, 3)]
-    for v, b, w in picks[:16]:
-        rows.append((pid, f"s{v}-{b}-{w + (v % 2)}", 2.487))     # (a round 2.5 reads as a self-rating)
-    extra = pd.DataFrame(rows, columns=["pbp_user_id", "session_key", "rating_at_time"])
+    pid = 77777
+    extra = pd.DataFrame([(pid, k, rating) for k in rows_fn()], columns=["pbp_user_id", "session_key", "rating_at_time"])
     extra = extra.merge(s[["session_key", "fid", "starts_at"]], on="session_key")
     extra["last_seen"], extra["cancelled"] = extra["starts_at"], False
     m = pd.concat([m, extra], ignore_index=True)
@@ -210,8 +203,26 @@ def test_many_different_stronger_sessions_add_up():
            "values": V2.self_ratings(det["d"]), "coaches": det["coaches"]}
     new, _ = V2.solve(det["d"], det["sess"], det["dn"], cal)
     old, _ = V2.solve(det["d"], det["sess"], det["dn"], cal, cfg=V2.CFG_BEFORE)
-    assert old.at[pid, "room_w"] == 0                       # no session had 3 visits: rooms said nothing
-    assert new.at[pid, "room_w"] > 0
-    assert new.at[pid, "level"] > old.at[pid, "level"] + 0.05
-    # the old and new settings' tests are both in the build
+    return pid, new, old, summary
+
+
+def test_many_different_stronger_sessions_add_up():
+    """A player with a 2.5 DUPR who books stronger sessions all over town, once
+    or twice each (a round 2.5 reads as a self-rating, so 2.487): they play at
+    those rooms' level, so the PM level goes there, well above their DUPR."""
+    picks = [(v, b, w) for v in (101, 102, 103, 104, 105, 106) for b in (1, 2) for w in (0, 3)]
+    pid, new, old, summary = _with_player(lambda: [f"s{v}-{b}-{w + (v % 2)}" for v, b, w in picks[:16]])
+    assert new.at[pid, "level"] > 2.85                      # rooms of 2.8 and 3.25
     assert summary["tests"]["before"]["hidden"] is not None
+
+
+def test_a_room_just_above_them_now_counts():
+    """Playing weekly in a room a little above their DUPR (inside its range, so
+    before 8 Dec it said nothing) now pulls them up towards it."""
+    pid, new, old, _ = _with_player(lambda: [f"s{v}-1-{w}" for v in (101, 103) for w in range(8)], rating=2.6)
+    assert new.at[pid, "level"] > old.at[pid, "level"] + 0.05
+
+
+def test_playing_down_does_not_pull_a_strong_player_down():
+    pid, new, old, _ = _with_player(lambda: [f"s{v}-1-{w}" for v in (101, 103) for w in range(8)], rating=3.6)
+    assert abs(new.at[pid, "level"] - old.at[pid, "level"]) < 0.02
