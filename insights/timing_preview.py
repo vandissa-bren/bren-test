@@ -88,6 +88,9 @@ def build(s, r, now):
     # seen at the very start may have booked any time before (censored).
     r["watch_start"] = r["first_obs"].where(r["first_obs"] > capture_start, capture_start)
     r["exact"] = r["first_seen"] > r["watch_start"] + pd.Timedelta(minutes=EXACT_GAP_MIN)
+    # nobody books after the start: a first sighting at or after it is a roster
+    # read back later (backfill_rosters.py, 9 Dec 2026), booked some time before
+    r["exact"] &= r["first_seen"] < r["starts_at"]
     r["lead_days"] = (r["starts_at"] - r["first_seen"]).dt.total_seconds() / 86400
     # Usable for lead-time shares: the session has started (no late bookers to
     # come) and we watched it for at least LEAD_WINDOW_DAYS, so every booking is
