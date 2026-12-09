@@ -33,6 +33,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from extract_thejar import PlayByPointAPI  # noqa: E402
+from player_ids import Resolver  # noqa: E402
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://stwohmddmdwttasbyblt.supabase.co").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_KEY", "")
@@ -94,6 +95,7 @@ async def main():
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         targets = await played_sessions(client, dates)
+        ids = await Resolver.load(client, SUPABASE_URL, SUPABASE_KEY)
         print(f"Re-read: {len(targets)} played sessions, {len(DAYS)} offsets ({', '.join(map(str, DAYS))} days)")
         run_at = datetime.now(timezone.utc).isoformat()
         checks, ok, empty, failed, players = [], 0, 0, 0, 0
@@ -118,8 +120,10 @@ async def main():
                     why[f"HTTP {m.group(1)}" if m else type(e).__name__] += 1
                 await asyncio.sleep(0.3)
             for t, rd in results:
-                users = [{"id": u.get("id"), "rating": u.get("rating")}
-                         for u in (rd or {}).get("users", []) if u.get("id") is not None]
+                # ids put back (PlayByPoint stopped sending them, 8 Dec); only
+                # real ones: a stand-in has no DUPR history to check against
+                users = [{"id": u["id"], "rating": u.get("rating")}
+                         for u in ids.with_ids((rd or {}).get("users", [])) if u["id"] > 0]
                 if users:
                     ok += 1
                     players += len(users)
@@ -146,10 +150,17 @@ async def main():
         print(f"  {k:>2} days after: {per_offset[k][0]} sessions read, {per_offset[k][1]} players")
     if failed:
         print(f"  failed reads by reason: {', '.join(f'{k}: {n}' for k, n in why.most_common())}")
+    print(f"  player ids: {ids.summary()}")
     print(f"REREAD SUMMARY  sessions={len(targets)}  read_ok={ok}  empty={empty}  failed={failed}  "
           f"players={players}  dupr_checks={written['checks']}  new_duprs={written['changes']}")
     if targets and ok == 0:
-        print("READ NOTHING FROM PLAYBYPOINT — session may be expired or blocked")
+        if empty:
+            # the roster call is public: signed out, or PlayByPoint changing
+            # what it sends, reads as empty rather than refused (9 Dec 2026)
+            print("EVERY ROSTER CAME BACK EMPTY — either the PlayByPoint sign-in has lapsed (refresh "
+                  "PBP_COOKIES_JSON) or PlayByPoint has changed what a roster sends again (run Played Roster Probe)")
+        else:
+            print("READ NOTHING FROM PLAYBYPOINT — session may be expired or blocked")
         sys.exit(1)
 
 
