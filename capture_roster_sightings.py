@@ -28,7 +28,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from extract_thejar import PlayByPointAPI, _extract_react_props_from_html
+from extract_thejar import PlayByPointAPI, _extract_react_props_from_html  # noqa: E402
+from player_ids import Resolver  # noqa: E402
 
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://stwohmddmdwttasbyblt.supabase.co").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_KEY", "")
@@ -119,9 +120,11 @@ def hidden_roster(players: list, t: dict) -> bool:
             and 0 <= left < cap)
 
 
-async def fetch_roster(api, lesson_id) -> list[dict] | None:
+async def fetch_roster(api, lesson_id, ids=None) -> list[dict] | None:
     """The current roster for one session. None on failure (so the caller can
-    tell 'empty' from 'could not read' and NOT record a spurious mass-departure)."""
+    tell 'empty' from 'could not read' and NOT record a spurious mass-departure).
+    `ids` (player_ids.Resolver) puts each player's id back: PlayByPoint stopped
+    sending it around 8 Dec 2026."""
     try:
         rd = await api._get_json(
             "/api/public/clinics/lesson_players",
@@ -135,7 +138,7 @@ async def fetch_roster(api, lesson_id) -> list[dict] | None:
          "initials": u.get("name_initials"), "rating": u.get("rating"),
          # kept for the claimed tournaments' and leagues' lists (take_in_claimed)
          "avatar": u.get("avatar") or "", "is_child": u.get("is_child") is True}
-        for u in (rd or {}).get("users", [])
+        for u in ((ids or Resolver()).with_ids((rd or {}).get("users", [])))
         if u.get("id") is not None
     ]
 
@@ -241,6 +244,7 @@ async def main():
             print("No catalogue rows; nothing to capture.")
             sys.exit(1)
         targets = collect_target_sessions(catalogue)
+        ids = await Resolver.load(client, SUPABASE_URL, SUPABASE_KEY)
         print(f"Roster capture: {len(targets)} sessions, day window {DAYS_START}..{DAYS_AHEAD-1}")
 
         run_at = datetime.now(timezone.utc).isoformat()
@@ -251,7 +255,7 @@ async def main():
         async with PlayByPointAPI(cookies=cookies, club_slug="thejar", **kw) as api:
             api._user_id = user_id
             for t in targets:
-                players = await fetch_roster(api, t["lesson_id"])
+                players = await fetch_roster(api, t["lesson_id"], ids)
                 if players is None:
                     failures += 1
                     continue                      # could-not-read: send nothing for it
@@ -366,7 +370,7 @@ async def main():
             people = {}
             for o in observations:
                 for p in o.get("players") or []:
-                    if p.get("id") is not None:
+                    if p.get("id") is not None and p["id"] > 0:    # never a stand-in id
                         people[p["id"]] = {"id": p["id"], "name": p.get("name") or "", "initials": p.get("initials") or "",
                                            "is_child": p.get("is_child") is True}
             try:
@@ -433,6 +437,7 @@ async def main():
             else:
                 print(f"  UPKEEP RPC FAILED: HTTP {r.status_code} {r.text[:160]}")
 
+        print(f"Player ids: {ids.summary()}")
         if hidden:
             print(f"Rosters hidden: {hidden} sessions at {len(hidden_venues)} venues came back empty "
                   f"while their listing counts bookings; left as listed")
@@ -444,6 +449,16 @@ async def main():
         # Loud only if we read NOTHING at all (session dead / blocked).
         if targets and (withppl + empty + hidden) == 0:
             print("READ NOTHING FROM PLAYBYPOINT — session may be expired or blocked")
+            sys.exit(1)
+        # No players anywhere (9 Dec 2026): the roster call is public, so a
+        # lapsed sign-in is not refused, and when PlayByPoint changed what a
+        # roster sends (dropped ids, 8 Dec) every roster also read as empty.
+        # Both look like every venue hiding its roster at once; real hiding
+        # is a few venues.
+        if withppl == 0 and hidden >= 10:
+            print(f"NO PLAYERS IN ANY ROSTER ({hidden} sessions at {len(hidden_venues)} venues 'hidden') — "
+                  "either the PlayByPoint sign-in has lapsed (refresh PBP_COOKIES_JSON) or PlayByPoint "
+                  "has changed what a roster sends again (run Played Roster Probe)")
             sys.exit(1)
 
 
