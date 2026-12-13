@@ -428,6 +428,99 @@ def _league_night_rows(program_slug: str, facility_id: int, lessons: list, today
     return rows
 
 
+LESSON_WINDOW_DAYS = 120   # lessons this far either side of today (pbp_lessons)
+
+
+def _lesson_rows(program_slug: str, facility_id: int, lessons: list, today: str) -> list[dict]:
+    """One pbp_lessons row per lesson ANY programme's page lists, past and
+    future, deleted ones included (9 Dec 2026, 20270301100000): the courts it
+    uses (draft_court_ids), its series (batch_id), and whether and when the
+    venue cancelled it (deleted_at, enrollment_cancelled_at). Lessons with no
+    id or date, or more than LESSON_WINDOW_DAYS from today, are skipped."""
+    def num(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    def ts(v):
+        if isinstance(v, str) and v:
+            try:
+                datetime.fromisoformat(v.replace("Z", "+00:00"))
+                return v
+            except ValueError:
+                return None
+        return None
+    t = date.fromisoformat(today)
+    lo = (t - timedelta(days=LESSON_WINDOW_DAYS)).isoformat()
+    hi = (t + timedelta(days=LESSON_WINDOW_DAYS)).isoformat()
+    rows = []
+    for l in lessons or []:
+        if not isinstance(l, dict):
+            continue
+        lid = num(l.get("id"))
+        ld = str(l.get("lesson_date") or "")
+        if lid is None or not re.match(r"^\d{4}-\d{2}-\d{2}$", ld) or not (lo <= ld <= hi):
+            continue
+        courts = [c for c in (num(x) for x in (l.get("draft_court_ids") or [])
+                              if not isinstance(x, bool)) if c is not None]
+        batch = l.get("batch_id")
+        status = l.get("status")
+        rows.append({
+            "lesson_id": lid,
+            "program_slug": program_slug,
+            "venue_id": f"pbp-{int(facility_id)}",
+            "lesson_date": ld,
+            "start_time": _sec_to_hms(l.get("hour_start")),
+            "end_time": _sec_to_hms(l.get("hour_end")),
+            "batch_id": str(batch).strip() if batch not in (None, "") else None,
+            "court_ids": sorted(set(courts)) or None,
+            "capacity": num(l.get("capacity")),
+            "player_count": num(l.get("player_count")),
+            "status": str(status) if status not in (None, "") else None,
+            "customized": l.get("customized") is True,
+            "pbp_created_at": ts(l.get("created_at")),
+            "pbp_updated_at": ts(l.get("updated_at")),
+            "deleted_at": ts(l.get("deleted_at")),
+            "enrollment_cancelled_at": ts(l.get("enrollment_cancelled_at")),
+        })
+    return rows
+
+
+async def record_lessons(rows: list[dict]) -> None:
+    """Save every programme lesson the scrape saw (pbp_lessons), keyed by
+    lesson id; first_read is left to the table's default. Never fails the run."""
+    if not rows:
+        return
+    read_at = datetime.utcnow().isoformat() + "Z"
+    body = [{**r, "read_at": read_at} for r in {r["lesson_id"]: r for r in rows}.values()]
+    headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json",
+               "Prefer": "resolution=merge-duplicates,return=minimal"}
+    saved, failed = 0, 0
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for i in range(0, len(body), 500):
+                chunk = body[i:i + 500]
+                try:
+                    resp = await client.post(f"{SUPABASE_URL}/rest/v1/pbp_lessons?on_conflict=lesson_id",
+                                             json=chunk, headers=headers)
+                except Exception as e:
+                    failed += 1
+                    console.print(f"  [yellow]Lessons batch NOT saved: {type(e).__name__}[/yellow]")
+                    continue
+                if resp.status_code in (200, 201, 204):
+                    saved += len(chunk)
+                else:
+                    failed += 1
+                    console.print(f"  [yellow]Lessons batch NOT saved: HTTP {resp.status_code} {resp.text[:200]}[/yellow]")
+        n_courts = sum(1 for r in body if r["court_ids"])
+        n_cancel = sum(1 for r in body if r["deleted_at"] or r["enrollment_cancelled_at"])
+        console.print(f"  Lessons: {saved} saved ({n_courts} with courts, {n_cancel} cancelled by the venue)"
+                      + (f", {failed} batch(es) failed" if failed else ""))
+    except Exception as e:
+        console.print(f"  [yellow]Lessons NOT saved: {type(e).__name__}[/yellow]")
+
+
 async def record_league_nights(rows: list[dict]) -> bool:
     """Save every league night the scrape saw (pbp_league_nights,
     20261110100000), keyed by lesson id. Only nights read this run are
@@ -824,6 +917,7 @@ async def scrape_pbp_venue(
         "_entry": [],               # each program's entry window (programme_entry_rules)
         "_about": [],               # each program's description (programme_about)
         "_nights": [],              # every night of each competitive program (pbp_league_nights)
+        "_lessons": [],             # every lesson of every program: courts, series, venue cancellations (pbp_lessons)
         "_nights_seen": [],         # (slug, lesson ids) per competitive page read in full, to prune moved/deleted nights
     }
 
@@ -897,6 +991,10 @@ async def scrape_pbp_venue(
 
                     # When entries close and open (programme_entry_rules)
                     result["_entry"].append(_entry_rule(program_slug, facility_id, props, lessons_raw, _today))
+
+                    # Every lesson of every programme: its courts, its series and
+                    # whether the venue cancelled it (pbp_lessons, 9 Dec 2026)
+                    result["_lessons"].extend(_lesson_rows(program_slug, facility_id, lessons_raw, _today))
 
                     # Every night of a league or tournament, past and future
                     # (pbp_league_nights), with its batch
@@ -1110,6 +1208,7 @@ async def run_once():
         entry_rows = []     # programme_entry_rules rows, likewise
         about_rows = []     # programme_about rows, likewise
         night_rows = []     # pbp_league_nights rows, likewise
+        lesson_rows = []    # pbp_lessons rows, likewise
         night_seen = []     # (slug, lesson ids) of programmes read in full, to prune stale nights
         far_rows = []       # sessions beyond the window, for the fill log
         for r in pbp_results:
@@ -1121,6 +1220,7 @@ async def run_once():
             entry_rows.extend(r.pop("_entry", []))
             about_rows.extend(r.pop("_about", []))
             night_rows.extend(r.pop("_nights", []))
+            lesson_rows.extend(r.pop("_lessons", []))
             night_seen.extend(r.pop("_nights_seen", []))
             for row in r.pop("_listing", []):
                 listing_rows.append({"facility_id": int(r["id"]), **row})
@@ -1161,6 +1261,7 @@ async def run_once():
         await record_listing_horizon(listing_rows)
         await record_entry_rules(entry_rows)
         await record_programme_about(about_rows)
+        await record_lessons(lesson_rows)
         if await record_league_nights(night_rows):
             await prune_league_nights(night_seen)
         else:
