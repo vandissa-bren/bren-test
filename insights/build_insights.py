@@ -94,9 +94,15 @@ COLS = {
     # read came (roster_hidden_sessions, 20270226100000). From then on a capture
     # run proves nothing about who left (cancellations.classify)
     "hidden": ["session_key", "first_hidden"],
+    # optional: every programme lesson as its page lists it (pbp_lessons, 20270301100000):
+    # the courts it uses, the venue's own series (batch_id), and whether the venue
+    # cancelled it. Read daily by push_to_supabase.py from 9 Dec 2026.
+    "lessons": ["session_key", "lesson_id", "program_slug", "venue_id", "lesson_date", "start_time", "end_time",
+                "batch_id", "court_ids", "capacity", "player_count", "status", "customized", "pbp_created_at",
+                "deleted_at", "enrollment_cancelled_at", "first_read", "read_at"],
 }
 OPTIONAL = {"programs", "firsts", "ratelog", "ratechecks", "pbpreads", "courtrates", "slotshifts", "waitlists", "courthire",
-            "progdetails", "hidden"}
+            "progdetails", "hidden", "lessons"}
 
 
 def sb():
@@ -241,7 +247,7 @@ def export(client, url, h, frm, to, d: Path, chunk_days: int = 14, skip=(), cour
                "slotshifts": ["facility_id", "slot_date", "slot_start", "shift"],
                "waitlists": ["session_key", "observed_at"],
                "courthire": ["fid", "slot_date", "slot_start"],
-               "progdetails": ["program_slug"], "hidden": ["session_key"]}[kind]
+               "progdetails": ["program_slug"], "hidden": ["session_key"], "lessons": ["lesson_id"]}[kind]
         df = df.drop_duplicates(key)
         df.to_csv(d / f"{kind}.csv", index=False)
         counts[kind] = len(df)
