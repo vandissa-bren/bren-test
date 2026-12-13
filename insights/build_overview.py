@@ -423,7 +423,7 @@ def money(g) -> dict:
     p = g[g["price_n"].notna()]
     low = p["mprice_n"].where(p["mprice_n"].notna(), p["price_n"])
     both = p[p["mprice_n"].notna() & (p["price_n"] > 0)]
-    chrs = p["dur_h"] * courts_used(p)
+    chrs = p["dur_h"] * (p["courts"] if "courts" in p else courts_used(p))
     ctimed = p[chrs.notna() & (chrs > 0)]
     hire = g["hire_rate"].dropna() if "hire_rate" in g else pd.Series(dtype=float)
     return {
@@ -639,6 +639,13 @@ def main():
     f["co_list"] = (f["coaches"] if "coaches" in f else pd.Series([None] * len(f), index=f.index)).map(_coach_list)
     f["hire_rate"] = hire_rates(f, _optional_csv("courtrates"), _optional_csv("slotshifts"))
     f["courts"] = courts_used(f)
+    # the courts each session really takes, from the court grid where it shows
+    # them (court_use.py, 13 Dec 2026); the estimate from capacity elsewhere
+    import court_use as CU
+    _grid = CU.courts_from_grid(f, _optional_csv("courthire"))
+    f["courts_est"], f["courts_grid"] = f["courts"], _grid.notna()
+    f["courts"] = _grid.fillna(f["courts"])
+    print(f"Courts per session: {int(_grid.notna().sum())} of {len(f)} from the court grid, the rest estimated")
     f["slot"] = np.where(f["weekend"], "Weekend", "Weekday " + f["daypart"].map(
         {"early": "before 9am", "day": "9am–5pm", "evening": "after 5pm"}))
     # fill 7 / 3 / 1 days out, each where we were watching the session by then
@@ -814,6 +821,18 @@ def main():
         traceback.print_exc()
         print(f"New venue guide: failed ({type(e).__name__}); left out of this build")
         data["figures"]["guide"] = {"venues": {}}
+
+    # how often each venue cancels its own sessions (venue_cancels.py, 13 Dec 2026)
+    import venue_cancels as VC
+    try:
+        kind_of = dict(zip(f["session_key"], [GD.kind_of(a, b) for a, b in zip(f["fgroup"], f["lvl"])]))
+        data["figures"]["venueCancels"] = VC.build(_optional_csv("lessons"), vmap, kind_of)
+        vc = data["figures"]["venueCancels"]
+        if vc:
+            print(f"Venue cancellations: {vc['cancelled']} of {vc['lessons']} lessons since {vc['since']}")
+    except Exception as e:
+        print(f"Venue cancellations: failed ({type(e).__name__}); left out")
+        data["figures"]["venueCancels"] = None
 
     # ── ratings: how DUPRs move (Insights › Ratings; ratings.py) ──
     import ratings as RT
