@@ -7,11 +7,15 @@ going (/app/posts/attendees) answer "Error authenticating user!". The website
 sends its login as three headers, Os-Token-Id, Os-Token-Value and Os-User-Id
 (14 Dec 2026), read here from OS_TOKEN_ID, OS_TOKEN_VALUE and OS_USER_ID.
 
-For a few upcoming sessions of the clubs Blake approved, this asks both
-endpoints signed in and prints the SHAPE of the answers only: status, field
-names, description length, how many are going, and which fields a player
-carries and how many of them have each one filled in. It never prints a token,
-a description or anyone's name, because Actions logs on this repo are public.
+First run (14 Dec): signed in, listOne gives the description; attendees is
+refused (organisers only). listOne also carries `going` and `waitlist`.
+
+For a few upcoming sessions of the clubs Blake approved, this asks listOne
+signed in and prints the SHAPE of the answer only: description length, the
+fields of `going`, `waitlist`, `reviews` and `scores` and how many entries
+have each filled in, and the session's fees, taxes, discounts and memberships
+(venue settings). It never prints a token, a description or anyone's name,
+because Actions logs on this repo are public.
 
     OS_TOKEN_ID=... OS_TOKEN_VALUE=... OS_USER_ID=... python opensports_probe.py
 
@@ -19,6 +23,7 @@ Exit code 0 always: it's a look, not a check.
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 
@@ -70,31 +75,34 @@ def main() -> None:
         r = inn.get(f"{API}/app/posts/listOne", params={"aliasID": alias})
         j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
         res = j.get("result")
-        print(f"  listOne: HTTP {r.status_code} response {j.get('response')} {(j.get('message') or '')[:40]}")
+        # The API's messages can start with the account's first name: drop it.
+        msg = (j.get("message") or "").split(",", 1)[-1].strip()[:60]
+        print(f"  listOne: HTTP {r.status_code} response {j.get('response')} {msg}")
         if isinstance(res, dict):
-            print(f"    fields: {', '.join(sorted(res))}")
-            for k in ("description", "details", "body", "about"):
-                if isinstance(res.get(k), str):
-                    print(f"    {k}: {len(res[k])} characters")
-        time.sleep(1)
-
-        r = inn.get(f"{API}/app/posts/attendees", params={"postID": pid})
-        j = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-        res = j.get("result")
-        print(f"  attendees: HTTP {r.status_code} response {j.get('response')} {(j.get('message') or '')[:40]} result {shape(res)}")
-        people = res if isinstance(res, list) else next((v for v in (res or {}).values() if isinstance(v, list)), []) if isinstance(res, dict) else []
-        if people:
-            filled = {}
-            for person in people:
-                if isinstance(person, dict):
-                    for k, v in person.items():
-                        if v not in (None, "", [], {}):
-                            filled[k] = filled.get(k, 0) + 1
-            print(f"    {len(people)} people; fields filled (how many of them): "
-                  + ", ".join(f"{k} {n}" for k, n in sorted(filled.items())))
-            nested = {k: shape(v) for k, v in (people[0] if isinstance(people[0], dict) else {}).items() if isinstance(v, (dict, list))}
-            if nested:
-                print(f"    nested in the first: {nested}")
+            if isinstance(res.get("description"), str):
+                print(f"    description: {len(res['description'])} characters")
+            print(f"    hideAttendees {res.get('hideAttendees')}, registeredAttendees {res.get('registeredAttendees')}")
+            # Who is going: field names, and how many people have each filled in.
+            for k in ("going", "waitlist", "reviews", "scores"):
+                v = res.get(k)
+                print(f"    {k}: {shape(v)}")
+                people = v if isinstance(v, list) else next((x for x in (v or {}).values() if isinstance(x, list)), []) if isinstance(v, dict) else []
+                if people and isinstance(people[0], dict):
+                    filled = {}
+                    for person in people:
+                        for kk, vv in (person.items() if isinstance(person, dict) else []):
+                            if vv not in (None, "", [], {}):
+                                filled[kk] = filled.get(kk, 0) + 1
+                    print(f"      {len(people)} entries; filled (how many): "
+                          + ", ".join(f"{kk} {n}" for kk, n in sorted(filled.items())))
+                    nested = {kk: shape(vv) for kk, vv in people[0].items() if isinstance(vv, (dict, list))}
+                    if nested:
+                        print(f"      nested in the first: {nested}")
+            # Prices: fees and taxes are the venue's settings, not anyone's data.
+            for k in ("fees", "taxes", "discounts", "memberships"):
+                v = res.get(k)
+                print(f"    {k}: {json.dumps(v, default=str)[:400]}")
+            print(f"    data: {shape(res.get('data'))}  place: {shape(res.get('place'))}")
         time.sleep(1)
 
 
