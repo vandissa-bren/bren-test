@@ -791,7 +791,7 @@ async def _warm_single_date(target, supabase_data=None):
             vid = r.get("id")
             filtered_sessions = _lift_abouts(r.get("sessions", []))   # as pbp_availability: no descriptions
             output.append({"id": vid, "name": r.get("name"), "slug": r.get("slug"), "platform": "playbypoint", "court_blocks": court_blocks_by_id.get(vid, []), "sessions": filtered_sessions, "error": None})
-        output.extend(_opensports_entries(await _read_from_supabase("opensports")))   # 14 Dec 2026
+        output.extend(_opensports_entries(await _read_from_supabase("opensports"), date_str))   # 14 Dec 2026
         response = {"date": date_str, "from": "00:00", "to": "23:30", "venues": output, "total_court_blocks": sum(len(v["court_blocks"]) for v in output), "total_sessions": sum(len(v["sessions"]) for v in output), "source": "live", "cached_count": len(output)}
         _cache_set(cache_key, response)
         logger.info(f"Cache warmed for {date_str}: {response['total_court_blocks']} blocks, {response['total_sessions']} sessions")
@@ -1017,7 +1017,7 @@ def _lift_abouts(sessions):
     return out
 
 
-def _opensports_entries(rows):
+def _opensports_entries(rows, date_str: Optional[str] = None):
     """OpenSports groups as venues of the availability list (14 Dec 2026).
 
     fetch_opensports.py (its own repo) saves one availability_cache row per
@@ -1027,7 +1027,11 @@ def _opensports_entries(rows):
 
     A session the scraper marked `duplicate_of` is also listed on PlayByPoint
     (same date, start and price) and is left out: the PBP copy shows
-    (Blake, 14 Dec: PBP by default)."""
+    (Blake, 14 Dec: PBP by default).
+
+    Court hire (14 Dec 2026): a club whose courts are booked on SportLogic
+    (fetch_sportlogic.py) keeps them in the row's by_date, as PlayByPoint
+    venues do; the requested day's blocks are passed through. No date: none."""
     out = []
     for r in rows or []:
         vid = r.get("id")
@@ -1035,8 +1039,9 @@ def _opensports_entries(rows):
             continue
         sessions = [s for s in (r.get("sessions") or [])
                     if isinstance(s, dict) and not s.get("duplicate_of")]
+        blocks = (r.get("by_date") or {}).get(date_str, []) if date_str else []
         out.append({"id": vid, "name": r.get("name"), "slug": r.get("slug"),
-                    "platform": "opensports", "court_blocks": [],
+                    "platform": "opensports", "court_blocks": blocks if isinstance(blocks, list) else [],
                     "sessions": _lift_abouts(sessions), "error": None})
     return out
 
@@ -1138,7 +1143,7 @@ async def pbp_availability(
     output = []
     # OpenSports groups after PlayByPoint's venues (_opensports_entries).
     os_rows = [] if os_filter == set() else await _read_from_supabase("opensports")
-    os_entries = [v for v in _opensports_entries(os_rows) if os_filter is None or v["id"] in os_filter]
+    os_entries = [v for v in _opensports_entries(os_rows, date_str) if os_filter is None or v["id"] in os_filter]
     for r in supabase_data:
         vid = r.get("id")
         all_sessions = r.get("sessions", [])
