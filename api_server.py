@@ -305,9 +305,19 @@ _last_good: dict[str, list[dict]] = {}
 
 def _remember(platform: str, rows: list[dict]) -> None:
     _last_good[platform] = rows
+    # One file for every platform (14 Dec 2026). It held only the last
+    # platform written, so once OpenSports rows were read too, each read
+    # replaced the PlayByPoint snapshot that keeps Book up when Supabase
+    # can't be reached.
     try:
+        try:
+            with open(_LAST_GOOD_PATH) as f:
+                kept = json.load(f) or {}
+        except Exception:
+            kept = {}
+        kept[platform] = rows
         with open(_LAST_GOOD_PATH, "w") as f:
-            json.dump({platform: rows}, f)
+            json.dump(kept, f)
     except Exception:
         pass                                  # a snapshot that cannot be written is not fatal
 
@@ -781,6 +791,7 @@ async def _warm_single_date(target, supabase_data=None):
             vid = r.get("id")
             filtered_sessions = _lift_abouts(r.get("sessions", []))   # as pbp_availability: no descriptions
             output.append({"id": vid, "name": r.get("name"), "slug": r.get("slug"), "platform": "playbypoint", "court_blocks": court_blocks_by_id.get(vid, []), "sessions": filtered_sessions, "error": None})
+        output.extend(_opensports_entries(await _read_from_supabase("opensports")))   # 14 Dec 2026
         response = {"date": date_str, "from": "00:00", "to": "23:30", "venues": output, "total_court_blocks": sum(len(v["court_blocks"]) for v in output), "total_sessions": sum(len(v["sessions"]) for v in output), "source": "live", "cached_count": len(output)}
         _cache_set(cache_key, response)
         logger.info(f"Cache warmed for {date_str}: {response['total_court_blocks']} blocks, {response['total_sessions']} sessions")
@@ -993,12 +1004,40 @@ def _lift_abouts(sessions):
             continue
         html = s.get("description_html") or ""
         plain = s.get("description") or ""
-        s = {k: v for k, v in s.items() if k not in ("description", "description_html")}
-        if html or plain:
-            key = _about_key(html, plain)
-            _abouts[key] = {"description": plain or None, "description_html": html or None}
+        # OpenSports descriptions are markdown (14 Dec 2026). A PBP session has
+        # none, so its key is made exactly as before.
+        md = s.get("description_md") or ""
+        s = {k: v for k, v in s.items() if k not in ("description", "description_html", "description_md")}
+        if html or plain or md:
+            key = _about_key(html, plain + ("\x00" + md if md else ""))
+            _abouts[key] = {"description": plain or None, "description_html": html or None,
+                            "description_md": md or None}
             s["about"] = key
         out.append(s)
+    return out
+
+
+def _opensports_entries(rows):
+    """OpenSports groups as venues of the availability list (14 Dec 2026).
+
+    fetch_opensports.py (its own repo) saves one availability_cache row per
+    group, `os-<groupId>`, platform 'opensports', with sessions in the PBP
+    shape. They join the same list as PlayByPoint's, so Book and the feed show
+    both alike; the app keys them to venues.json by id. No court hire.
+
+    A session the scraper marked `duplicate_of` is also listed on PlayByPoint
+    (same date, start and price) and is left out: the PBP copy shows
+    (Blake, 14 Dec: PBP by default)."""
+    out = []
+    for r in rows or []:
+        vid = r.get("id")
+        if not isinstance(vid, str) or not vid.startswith("os-"):
+            continue
+        sessions = [s for s in (r.get("sessions") or [])
+                    if isinstance(s, dict) and not s.get("duplicate_of")]
+        out.append({"id": vid, "name": r.get("name"), "slug": r.get("slug"),
+                    "platform": "opensports", "court_blocks": [],
+                    "sessions": _lift_abouts(sessions), "error": None})
     return out
 
 
@@ -1015,6 +1054,7 @@ async def pbp_abouts(
         _abouts_reread_at = _time.time()
         for r in await _read_from_supabase("playbypoint"):
             _lift_abouts(r.get("sessions") or [])
+        _opensports_entries(await _read_from_supabase("opensports"))
     return {k: _abouts[k] for k in wanted if k in _abouts}
 
 
@@ -1064,7 +1104,10 @@ async def pbp_availability(
     from_sec = _hhmm_to_sec(from_time)
     to_sec = _hhmm_to_sec(to_time)
 
-    ids_filter = {int(i.strip()) for i in venue_ids.split(",")} if venue_ids else None
+    # PlayByPoint ids are numbers; OpenSports groups are "os-<groupId>" (14 Dec 2026).
+    wanted_ids = [i.strip() for i in venue_ids.split(",") if i.strip()] if venue_ids else None
+    ids_filter = {int(i) for i in wanted_ids if i.isdigit()} if wanted_ids is not None else None
+    os_filter = {i for i in wanted_ids if re.fullmatch(r"os-\d+", i)} if wanted_ids is not None else None
     cache_key = f"availability:{date_str}:{from_time}:{to_time}:{venue_ids or 'all'}"
 
     # Check in-memory cache first
@@ -1076,7 +1119,7 @@ async def pbp_availability(
         result = await _personalise_prices(cached_result, pm_user_id)
         return result if await _signed_in(authorization) else _public_venues(result)
 
-    slug_map = {k: v for k, v in active_slug_map().items() if not ids_filter or k in ids_filter}
+    slug_map = {k: v for k, v in active_slug_map().items() if ids_filter is None or k in ids_filter}
 
     cookies, user_id, _ = _load_session_with_env_fallback()
 
@@ -1089,10 +1132,13 @@ async def pbp_availability(
         vid = r.get("id")
         by_date_data = r.get("by_date", {})
         court_blocks_by_id[vid] = by_date_data.get(date_str, [])
-    if ids_filter:
+    if ids_filter is not None:
         supabase_data = [r for r in supabase_data if r.get("id") in ids_filter]
 
     output = []
+    # OpenSports groups after PlayByPoint's venues (_opensports_entries).
+    os_rows = [] if os_filter == set() else await _read_from_supabase("opensports")
+    os_entries = [v for v in _opensports_entries(os_rows) if os_filter is None or v["id"] in os_filter]
     for r in supabase_data:
         vid = r.get("id")
         all_sessions = r.get("sessions", [])
@@ -1108,6 +1154,7 @@ async def pbp_availability(
             "sessions": filtered_sessions,
             "error": None,
         })
+    output.extend(os_entries)
 
     response = {
         "date": date_str,
